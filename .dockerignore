@@ -1,0 +1,11 @@
+.git
+.venv
+__pycache__
+.pytest_cache
+snapshots
+storage
+apify_storage
+evidence
+*.pyc
+.env
+WAR_ROOM_SPEC*.md

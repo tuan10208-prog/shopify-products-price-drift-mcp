@@ -1,0 +1,45 @@
+{
+  "concurrent_calls": 4,
+  "catalog_products_fixture": 250,
+  "max_products_per_call": 100,
+  "min_products_per_call": 100,
+  "total_products_delivered": 400,
+  "all_succeeded": true,
+  "errors": [],
+  "elapsed_secs": 0.134,
+  "baseline_rss_bytes": 35676160,
+  "baseline_rss_mb": 34.02,
+  "peak_rss_bytes": 43728896,
+  "peak_rss_mb": 41.7,
+  "post_gc_rss_mb": 39.51,
+  "rss_limit_mb": 96.0,
+  "container_memory_mbytes": 256.0,
+  "peak_within_96mb": true,
+  "peak_within_256mb": true,
+  "workers": [
+    {
+      "worker": 0,
+      "http_status": 200,
+      "is_error": false,
+      "products_count": 100
+    },
+    {
+      "worker": 1,
+      "http_status": 200,
+      "is_error": false,
+      "products_count": 100
+    },
+    {
+      "worker": 2,
+      "http_status": 200,
+      "is_error": false,
+      "products_count": 100
+    },
+    {
+      "worker": 3,
+      "http_status": 200,
+      "is_error": false,
+      "products_count": 100
+    }
+  ]
+}

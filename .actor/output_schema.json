@@ -1,0 +1,25 @@
+{
+  "actorOutputSchemaVersion": 1,
+  "title": "Shopify Products, Prices & Drift Monitor Output",
+  "description": "Normalized Shopify product and variant price/availability records or batch drift events, plus run diagnostics and Markdown summary.",
+  "properties": {
+    "results": {
+      "type": "string",
+      "title": "Products & Drift Events Dataset",
+      "description": "Default dataset containing full extracted products (record_type='product') when onlyChanges=false, or product-level drift records with variant_changes[] (record_type='product_drift') when onlyChanges=true.",
+      "template": "{{links.apiDefaultDatasetUrl}}/items"
+    },
+    "runDiagnosticsJson": {
+      "type": "string",
+      "title": "Run Diagnostics JSON",
+      "description": "Per-store extraction tier, status (extracted/no_baseline/recovered_uncertain/tier3_blocked), truncation flags, and comparison metrics.",
+      "template": "{{links.apiDefaultKeyValueStoreUrl}}/records/RUN_DIAGNOSTICS.json"
+    },
+    "driftReport": {
+      "type": "string",
+      "title": "Shopify Drift & Catalog Report (Markdown)",
+      "description": "Markdown summary of extracted products, variant price/availability drift events, and Tier-3 / baseline diagnostics.",
+      "template": "{{links.apiDefaultKeyValueStoreUrl}}/records/DRIFT_REPORT.md"
+    }
+  }
+}

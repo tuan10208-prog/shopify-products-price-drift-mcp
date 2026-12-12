@@ -1,0 +1,16 @@
+{
+  "tenancy": "MULTI_TENANT",
+  "memoryMbytes": 256,
+  "idleTimeoutSecs": 30,
+  "desiredRequestsPerActorRun": 2,
+  "maxRequestsPerActorRun": 4,
+  "disableStandbyFieldsOverride": true,
+  "shouldPassActorInput": false,
+  "smoke_call": {
+    "tool": "get_shopify_products",
+    "arguments": {
+      "storeUrl": "https://www.allbirds.com",
+      "maxProducts": 20
+    }
+  }
+}

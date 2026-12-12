@@ -1,0 +1,30 @@
+{
+  "apify-actor-start": {
+    "eventTitle": "Actor start",
+    "eventDescription": "Platform-managed synthetic startup fee charged once per batch Actor run (never manually charged in code).",
+    "eventPriceUsd": 0.00005,
+    "isPrimaryEvent": false,
+    "isOneTimeEvent": true
+  },
+  "product_extracted": {
+    "eventTitle": "Product extracted",
+    "eventDescription": "Per normalized Shopify product record extracted and delivered in full batch mode (onlyChanges=false) or Standby MCP.",
+    "eventPriceUsd": 0.0008,
+    "isPrimaryEvent": true,
+    "isOneTimeEvent": false
+  },
+  "store_snapshot_compared": {
+    "eventTitle": "Store snapshot compared",
+    "eventDescription": "Per Shopify store compared against a valid baseline snapshot in batch drift mode (onlyChanges=true), including 0-change runs.",
+    "eventPriceUsd": 0.005,
+    "isPrimaryEvent": false,
+    "isOneTimeEvent": false
+  },
+  "product_drift_detected": {
+    "eventTitle": "Product drift detected",
+    "eventDescription": "Per product-level price or stock availability drift record (with variant_changes[]) detected in batch drift mode.",
+    "eventPriceUsd": 0.0008,
+    "isPrimaryEvent": false,
+    "isOneTimeEvent": false
+  }
+}

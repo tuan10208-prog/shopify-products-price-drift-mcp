@@ -1,0 +1,25 @@
+{
+  "actorSpecification": 1,
+  "name": "shopify-products-price-drift-mcp",
+  "title": "Shopify Products, Prices & Inventory Scraper + Drift Monitor",
+  "description": "Extract normalized Shopify products, prices & boolean stock availability via pure HTTP (256MB RAM) and track price/availability drift in batch mode (onlyChanges) with named KV snapshots. Supports JSON-RPC stdio and stateless Multi-Tenant Apify Standby MCP.",
+  "seoTitle": "Shopify Products Scraper | Prices, Stock & Drift Monitor",
+  "seoDescription": "Extract Shopify products, prices & stock availability via HTTP/MCP. Monitor batch price & availability drift with named KV snapshots.",
+  "categories": [
+    "ECOMMERCE",
+    "AUTOMATION",
+    "MCP_SERVERS"
+  ],
+  "version": "1.0",
+  "buildTag": "latest",
+  "usesStandbyMode": true,
+  "webServerMcpPath": "/mcp",
+  "defaultRunOptions": {
+    "build": "latest",
+    "timeoutSecs": 600,
+    "memoryMbytes": 256
+  },
+  "input": "./input_schema.json",
+  "output": "./output_schema.json",
+  "dockerfile": "../Dockerfile"
+}

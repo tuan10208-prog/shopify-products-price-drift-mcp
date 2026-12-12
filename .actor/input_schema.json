@@ -1,0 +1,53 @@
+{
+  "title": "Shopify Products, Prices & Inventory Scraper + Drift Monitor Input",
+  "type": "object",
+  "schemaVersion": 1,
+  "properties": {
+    "storeUrl": {
+      "title": "Shopify Store URL",
+      "type": "string",
+      "description": "Public Shopify storefront URL or domain (e.g. 'https://www.allbirds.com').",
+      "editor": "textfield",
+      "prefill": "https://www.allbirds.com"
+    },
+    "storeUrls": {
+      "title": "Additional Shopify Store URLs (optional)",
+      "type": "array",
+      "description": "Optional list of Shopify storefront URLs or domains to scan or monitor in one batch run.",
+      "editor": "stringList"
+    },
+    "onlyChanges": {
+      "title": "Only Return Drift Changes (Batch KV Snapshot Diff)",
+      "type": "boolean",
+      "description": "Batch-only drift mode: compare each store against its named KV baseline snapshot and emit only product-level price or availability changes (returns no_baseline with 0 result charges if no baseline exists yet).",
+      "default": false
+    },
+    "maxProducts": {
+      "title": "Max Products per Store",
+      "type": "integer",
+      "description": "Maximum number of products to extract per store. In Tier-2 fallback (/sitemap_products_1.xml), defaults to 300 and is hard-capped at 1,000. In Tier-1 (/products.json), scans the full catalog when omitted.",
+      "prefill": 50,
+      "minimum": 1,
+      "maximum": 5000
+    },
+    "monitorKey": {
+      "title": "Snapshot Namespace Key (for onlyChanges Drift)",
+      "type": "string",
+      "description": "Named snapshot namespace inside the 'shopify-drift-snapshots' Key-Value Store.",
+      "default": "default-shopify-drift",
+      "editor": "textfield"
+    },
+    "baselineOnly": {
+      "title": "Baseline Only (Record Snapshot Without Charging Result Events)",
+      "type": "boolean",
+      "description": "Batch-only: capture current variant snapshots into named KV storage without pushing product records or charging result events.",
+      "default": false
+    },
+    "includeBodyHtml": {
+      "title": "Include body_html Description (default false)",
+      "type": "boolean",
+      "description": "Include raw product body_html in full extraction output. Disabled by default to keep memory <= 96MB.",
+      "default": false
+    }
+  }
+}

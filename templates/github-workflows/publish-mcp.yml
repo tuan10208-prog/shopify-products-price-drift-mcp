@@ -1,0 +1,161 @@
+name: Publish to Official MCP Registry
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - server.json
+      - .github/workflows/publish-mcp.yml
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+concurrency:
+  group: mcp-registry-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Validate and Publish via GitHub OIDC
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.23
+      MCP_REGISTRY_URL: https://registry.modelcontextprotocol.io
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies and run unit tests
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest
+          pytest -v
+
+      - name: Sync server.json version from release tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          tag_version = os.environ["GITHUB_REF"].removeprefix("refs/tags/v").strip()
+          if not tag_version:
+              raise SystemExit("Empty tag version extracted from GITHUB_REF")
+
+          server_path = Path("server.json")
+          data = json.loads(server_path.read_text(encoding="utf-8"))
+          data["version"] = tag_version
+          server_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+          print(f"Updated server.json version to {tag_version}")
+          PY
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+
+      - name: Download and verify mcp-publisher
+        run: |
+          set -euo pipefail
+          os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+          arch="$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
+          archive="mcp-publisher_${os}_${arch}.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+
+          mkdir -p "${RUNNER_TEMP}/bin"
+          tar xzf "$archive" -C "${RUNNER_TEMP}/bin" mcp-publisher
+          chmod +x "${RUNNER_TEMP}/bin/mcp-publisher"
+          rm -f "$archive" "$archive.sigstore.json"
+          echo "${RUNNER_TEMP}/bin" >> "$GITHUB_PATH"
+
+      - name: Validate server.json
+        run: mcp-publisher validate server.json
+
+      - name: Authenticate to Official MCP Registry via GitHub OIDC
+        run: mcp-publisher login github-oidc --registry="${MCP_REGISTRY_URL}"
+
+      - name: Publish server to Official MCP Registry
+        run: |
+          set -euo pipefail
+          SERVER_NAME="$(python -c 'import json, pathlib; print(json.loads(pathlib.Path("server.json").read_text(encoding="utf-8"))["name"])')"
+          SERVER_VERSION="$(python -c 'import json, pathlib; print(json.loads(pathlib.Path("server.json").read_text(encoding="utf-8"))["version"])')"
+          ENCODED_NAME="$(python -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$SERVER_NAME")"
+          ENCODED_VERSION="$(python -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$SERVER_VERSION")"
+          CHECK_URL="${MCP_REGISTRY_URL}/v0.1/servers/${ENCODED_NAME}/versions/${ENCODED_VERSION}"
+          HTTP_CODE="$(curl --silent --output /dev/null --write-out '%{http_code}' "$CHECK_URL" || echo "000")"
+          if [ "$HTTP_CODE" = "200" ]; then
+            echo "Version ${SERVER_NAME}@${SERVER_VERSION} already exists in Official MCP Registry; skipping duplicate publish."
+          else
+            mcp-publisher publish server.json
+          fi
+
+      - name: Verify live listing in Official MCP Registry
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import pathlib
+          import ssl
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          server_cfg = json.loads(pathlib.Path("server.json").read_text(encoding="utf-8"))
+          expected_name = server_cfg["name"]
+          expected_version = server_cfg["version"]
+          expected_remote = "https://mcp.apify.com?tools=aurelia-labs/shopify-products-price-drift-mcp"
+          registry_base = os.environ["MCP_REGISTRY_URL"].rstrip("/")
+          encoded_name = urllib.parse.quote(expected_name, safe="")
+          encoded_version = urllib.parse.quote(expected_version, safe="")
+          version_url = f"{registry_base}/v0.1/servers/{encoded_name}/versions/{encoded_version}"
+
+          try:
+              import certifi
+              ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+          except Exception:
+              ssl_ctx = ssl.create_default_context()
+
+          for attempt in range(1, 6):
+              try:
+                  with urllib.request.urlopen(version_url, timeout=20, context=ssl_ctx) as resp:
+                      payload = json.loads(resp.read().decode("utf-8"))
+                  server_obj = payload.get("server", payload)
+                  remotes = server_obj.get("remotes") or []
+                  remote_urls = [r.get("url") for r in remotes if isinstance(r, dict)]
+                  if (
+                      server_obj.get("name") == expected_name
+                      and server_obj.get("version") == expected_version
+                      and expected_remote in remote_urls
+                  ):
+                      print(f"Verified {expected_name}@{expected_version} -> {expected_remote} in Official MCP Registry")
+                      sys.exit(0)
+              except urllib.error.HTTPError as exc:
+                  if exc.code != 404:
+                      raise
+              if attempt < 5:
+                  time.sleep(3)
+
+          print(f"Expected {expected_name}@{expected_version} not verified at {version_url}", file=sys.stderr)
+          sys.exit(1)
+          PY
