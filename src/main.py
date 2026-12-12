@@ -25,14 +25,17 @@ import urllib.parse
 import urllib.request
 
 from .drift_store import (
+    DRIFT_MAX_VARIANTS,
     SNAPSHOT_KV_STORE_NAME,
+    CorruptSnapshotError,
+    DriftAccumulator,
     SnapshotState,
     VariantSnapshot,
-    apply_delivered_changes,
+    baseline_shard_count,
     canonical_store_domain,
     clear_pending_next,
-    compute_store_drift,
     load_baseline_snapshot,
+    read_baseline_manifest,
     recover_pending_next_if_present,
     safe_kv_prefix,
     snapshot_from_products,
@@ -720,11 +723,52 @@ async def _run_actor_session(
 
             if only_changes and not baseline_only:
                 # 1. Check baseline existence BEFORE scraping or charging any result event.
+                baseline_state: SnapshotState | None
                 if not prefix:
                     baseline_state = None
                     old_shard_count = 0
                 else:
-                    baseline_state, old_shard_count = await load_baseline_snapshot(snapshot_kvs, prefix)
+                    manifest_doc = await read_baseline_manifest(snapshot_kvs, prefix)
+                    stored_total = manifest_doc.get("total_variants") if manifest_doc is not None else None
+                    if isinstance(stored_total, int) and not isinstance(stored_total, bool) and stored_total > DRIFT_MAX_VARIANTS:
+                        store_diagnostics.append(
+                            {
+                                "input_raw": raw_store,
+                                "store_domain": canon_dom,
+                                "status": "baseline_exceeds_variant_cap",
+                                "tier": "none",
+                                "recovered_uncertain": False,
+                                "products_extracted": 0,
+                                "products_delivered": 0,
+                                "drift_products_detected": 0,
+                                "drift_products_delivered": 0,
+                                "truncated": False,
+                                "error": (
+                                    f"Stored baseline has {stored_total} variants (> {DRIFT_MAX_VARIANTS} drift memory cap); "
+                                    "drift comparison skipped. No result event was charged."
+                                ),
+                            }
+                        )
+                        continue
+                    try:
+                        baseline_state, old_shard_count = await load_baseline_snapshot(snapshot_kvs, prefix)
+                    except CorruptSnapshotError as exc:
+                        store_diagnostics.append(
+                            {
+                                "input_raw": raw_store,
+                                "store_domain": canon_dom,
+                                "status": "baseline_corrupt",
+                                "tier": "none",
+                                "recovered_uncertain": False,
+                                "products_extracted": 0,
+                                "products_delivered": 0,
+                                "drift_products_detected": 0,
+                                "drift_products_delivered": 0,
+                                "truncated": False,
+                                "error": f"{exc} Re-run with baselineOnly=true to rebuild it. No result event was charged.",
+                            }
+                        )
+                        continue
 
                 if baseline_state is None:
                     store_diagnostics.append(
@@ -744,16 +788,32 @@ async def _run_actor_session(
                     )
                     continue
 
-                res = await loop.run_in_executor(
-                    executor,
-                    lambda rs=raw_store: resolved_extract(
+                # Streaming drift: every Tier-1 page is compared and dropped immediately (no product list in RAM).
+                acc = DriftAccumulator(baseline_state, store_domain=canon_dom, max_variants=DRIFT_MAX_VARIANTS)
+
+                def _run_drift(rs: str = raw_store, acc_: DriftAccumulator = acc) -> StoreExtractionResult:
+                    if _supports_kwarg(resolved_extract, "on_page"):
+                        return resolved_extract(
+                            http_client,
+                            rs,
+                            max_products=max_products,
+                            include_body_html=False,
+                            deadline=run_deadline,
+                            on_page=acc_.add_page,
+                        )
+                    return resolved_extract(
                         http_client,
                         rs,
                         max_products=max_products,
                         include_body_html=False,
                         deadline=run_deadline,
-                    ),
-                )
+                    )
+
+                res = await loop.run_in_executor(executor, _run_drift)
+                if res.products:
+                    # Extractor ignored on_page and returned a materialized list (test doubles / legacy extractors).
+                    acc.add_page(res.products)
+                    res.products = []
 
                 if res.status == "tier3_blocked":
                     store_diagnostics.append(
@@ -775,15 +835,38 @@ async def _run_actor_session(
                     )
                     continue
 
-                comp = compute_store_drift(
-                    baseline_state,
-                    res.products,
-                    store_domain=res.store_domain,
-                    truncated=res.truncated,
-                )
+                if res.status != "extracted":
+                    # Scan produced no products at all (empty / unavailable catalog): comparing would flag the entire
+                    # baseline as missing. Skip: nothing is charged and the baseline is left untouched.
+                    store_diagnostics.append(
+                        {
+                            "input_raw": raw_store,
+                            "store_domain": res.store_domain or canon_dom,
+                            "status": "empty_scan_skipped",
+                            "tier": res.tier,
+                            "recovered_uncertain": False,
+                            "products_extracted": 0,
+                            "products_delivered": 0,
+                            "drift_products_detected": 0,
+                            "drift_products_delivered": 0,
+                            "truncated": res.truncated,
+                            "incomplete_reason": res.incomplete_reason,
+                            "deadline_reached": res.deadline_reached,
+                            "error": "Scan returned no products; drift comparison skipped (no charge, baseline unchanged).",
+                        }
+                    )
+                    continue
+
+                acc.store_domain = res.store_domain or acc.store_domain
+                scan_incomplete = bool(res.truncated or res.deadline_reached or acc.capped)
+                comp = acc.finalize(truncated=scan_incomplete)
+                incomplete_reason = "drift_variant_cap_reached" if acc.capped else res.incomplete_reason
+                del acc
 
                 # Commit protocol: 1) write pending_next -> 2) charge -> 3) push -> 4) promote
-                pend_shards = await write_pending_next(snapshot_kvs, prefix, comp.candidate_state)
+                candidate_state = comp.build_candidate_state()
+                pend_shards = await write_pending_next(snapshot_kvs, prefix, candidate_state)
+                del candidate_state  # free the full-size candidate copy before charging/pushing
 
                 if charging_enabled and charge_compare_event:
                     ok_cmp = await _charge_one("store_snapshot_compared", f"compare:{canon_dom}")
@@ -799,16 +882,17 @@ async def _run_actor_session(
                                 "recovered_uncertain": False,
                                 "products_extracted": res.total_products_returned,
                                 "products_delivered": 0,
-                                "drift_products_detected": len(comp.drift_events),
+                                "drift_products_detected": comp.event_count,
                                 "drift_products_delivered": 0,
-                                "truncated": res.truncated,
+                                "truncated": scan_incomplete,
+                                "incomplete_reason": incomplete_reason,
                             }
                         )
                         break
 
                 delivered_pids: set[str] = set()
                 drift_pushed = 0
-                for drift_ev in comp.drift_events:
+                for drift_ev in comp.iter_events():
                     if charging_enabled and charge_drift_event:
                         ok_drift = await _charge_one(
                             "product_drift_detected",
@@ -817,20 +901,15 @@ async def _run_actor_session(
                         if not ok_drift:
                             stop_due_to_limit = True
                             break
-                    if res.truncated:
+                    if scan_incomplete:
                         drift_ev["truncated"] = True
                     await actor_obj.push_data(drift_ev)
                     delivered_pids.add(drift_ev["product_id"])
                     drift_pushed += 1
                     total_drift_delivered += 1
 
-                promoted = apply_delivered_changes(
-                    baseline_state,
-                    comp.drift_events,
-                    delivered_pids,
-                    next_miss_streaks=comp.next_miss_streaks,
-                    cleared_miss_vids=comp.cleared_miss_vids,
-                )
+                # Promote in place: baseline = old baseline + ONLY the changes that were billed and delivered.
+                promoted = comp.promote(delivered_pids)
                 await write_baseline_snapshot(
                     snapshot_kvs,
                     prefix,
@@ -838,6 +917,8 @@ async def _run_actor_session(
                     previous_shard_count=old_shard_count,
                 )
                 await clear_pending_next(snapshot_kvs, prefix, pend_shards)
+                detected_events = comp.event_count
+                del promoted, baseline_state, comp
                 gc.collect()
 
                 store_diagnostics.append(
@@ -849,9 +930,10 @@ async def _run_actor_session(
                         "recovered_uncertain": False,
                         "products_extracted": res.total_products_returned,
                         "products_delivered": 0,
-                        "drift_products_detected": len(comp.drift_events),
+                        "drift_products_detected": detected_events,
                         "drift_products_delivered": drift_pushed,
-                        "truncated": res.truncated,
+                        "truncated": scan_incomplete,
+                        "incomplete_reason": incomplete_reason,
                         "deadline_reached": res.deadline_reached,
                         "elapsed_secs": res.elapsed_secs,
                         "charge_limit_reached": stop_due_to_limit,
@@ -859,26 +941,43 @@ async def _run_actor_session(
                 )
                 continue
 
-            # Full extraction mode (onlyChanges=false) or baselineOnly=true: stream page-by-page to keep RAM <= 96MB
+            # Full extraction mode (onlyChanges=false) or baselineOnly=true: stream page-by-page to keep RAM <= 96MB.
+            # Baseline policy (never lets a partial scan define "truth"):
+            #   * baselineOnly=true  -> explicit (re)record, written ONLY when the scan was complete.
+            #   * onlyChanges=false  -> seeds a baseline ONLY if none exists yet and the scan was complete;
+            #                           an existing baseline is never overwritten (undelivered drift must not be swallowed).
             delivered_variants: dict[str, VariantSnapshot] = {}
             delivered_vp: dict[str, str] = {}
             delivered_prod_count = 0
+            baseline_overflow = False
+
+            def _collect_variants(prod: dict[str, Any]) -> None:
+                nonlocal baseline_overflow
+                if baseline_overflow or not prefix:
+                    return
+                pid = str(prod.get("product_id") or "")
+                for var in prod.get("variants") or []:
+                    vid = str(var.get("variant_id") or "")
+                    if not vid:
+                        continue
+                    if len(delivered_variants) >= DRIFT_MAX_VARIANTS and vid not in delivered_variants:
+                        baseline_overflow = True
+                        delivered_variants.clear()
+                        delivered_vp.clear()
+                        return
+                    delivered_variants[vid] = (
+                        str(var.get("price") or "0.00"),
+                        str(var.get("compare_at_price") or ""),
+                        bool(var.get("available", False)),
+                    )
+                    if pid:
+                        delivered_vp[vid] = pid
 
             async def _handle_page_async(page_products: list[dict[str, Any]]) -> bool:
                 nonlocal delivered_prod_count, stop_due_to_limit
                 for prod in page_products:
                     if baseline_only:
-                        pid = str(prod.get("product_id") or "")
-                        for var in prod.get("variants") or []:
-                            vid = str(var.get("variant_id") or "")
-                            if vid:
-                                delivered_variants[vid] = (
-                                    str(var.get("price") or "0.00"),
-                                    str(var.get("compare_at_price") or ""),
-                                    bool(var.get("available", False)),
-                                )
-                                if pid:
-                                    delivered_vp[vid] = pid
+                        _collect_variants(prod)
                         continue
 
                     if charging_enabled and charge_product_event:
@@ -891,17 +990,7 @@ async def _run_actor_session(
                             return False
                     await actor_obj.push_data(prod)
                     delivered_prod_count += 1
-                    pid = str(prod.get("product_id") or "")
-                    for var in prod.get("variants") or []:
-                        vid = str(var.get("variant_id") or "")
-                        if vid:
-                            delivered_variants[vid] = (
-                                str(var.get("price") or "0.00"),
-                                str(var.get("compare_at_price") or ""),
-                                bool(var.get("available", False)),
-                            )
-                            if pid:
-                                delivered_vp[vid] = pid
+                    _collect_variants(prod)
                 return True
 
             def _on_page_sync(page_products: list[dict[str, Any]]) -> bool:
@@ -930,6 +1019,7 @@ async def _run_actor_session(
             # If extract_fn mock didn't use on_page and returned products directly, process them here.
             if res.status == "extracted" and res.products and delivered_prod_count == 0 and not delivered_variants:
                 await _handle_page_async(res.products)
+                res.products = []
 
             total_products_delivered += delivered_prod_count
 
@@ -953,23 +1043,53 @@ async def _run_actor_session(
                 )
                 continue
 
-            if prefix and delivered_variants:
-                _old_state, prev_shards = await load_baseline_snapshot(snapshot_kvs, prefix)
-                new_snap = SnapshotState(
-                    store_domain=canon_dom,
-                    variants=delivered_variants,
-                    variant_products=delivered_vp,
-                    miss_streaks={},
-                    updated_at=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-                )
-                await write_baseline_snapshot(snapshot_kvs, prefix, new_snap, previous_shard_count=prev_shards)
+            scan_complete = bool(
+                res.status == "extracted"
+                and not res.truncated
+                and not res.deadline_reached
+                and not stop_due_to_limit
+                and not baseline_overflow
+                and delivered_variants
+            )
+            baseline_action = "not_requested"
+            if prefix:
+                if not scan_complete:
+                    if baseline_overflow:
+                        baseline_action = "skipped_variant_cap"
+                    else:
+                        baseline_action = "skipped_incomplete_scan"
+                else:
+                    existing_shards = await baseline_shard_count(snapshot_kvs, prefix)
+                    if baseline_only or existing_shards is None:
+                        new_snap = SnapshotState(
+                            store_domain=canon_dom,
+                            variants=delivered_variants,
+                            variant_products=delivered_vp,
+                            miss_streaks={},
+                            updated_at=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                        )
+                        await write_baseline_snapshot(
+                            snapshot_kvs,
+                            prefix,
+                            new_snap,
+                            previous_shard_count=existing_shards or 0,
+                        )
+                        baseline_action = "recorded" if baseline_only else "seeded"
+                    else:
+                        baseline_action = "kept_existing"
+            delivered_variants = {}
+            delivered_vp = {}
 
             gc.collect()
+            if baseline_only:
+                store_status = "baseline_recorded" if baseline_action == "recorded" else "baseline_not_recorded"
+            else:
+                store_status = res.status
             store_diagnostics.append(
                 {
                     "input_raw": raw_store,
                     "store_domain": res.store_domain,
-                    "status": "baseline_recorded" if baseline_only else res.status,
+                    "status": store_status,
                     "tier": res.tier,
                     "recovered_uncertain": False,
                     "products_extracted": res.total_products_returned,
@@ -977,6 +1097,8 @@ async def _run_actor_session(
                     "drift_products_detected": 0,
                     "drift_products_delivered": 0,
                     "truncated": res.truncated,
+                    "incomplete_reason": res.incomplete_reason,
+                    "baseline_action": baseline_action,
                     "deadline_reached": res.deadline_reached,
                     "elapsed_secs": res.elapsed_secs,
                     "charge_limit_reached": stop_due_to_limit,
@@ -1114,24 +1236,38 @@ def run_local_cli(argv: list[str] | None = None) -> int:
 
             if args.only_changes and not args.baseline:
                 assert snap_kvs is not None
-                baseline_state, old_shards = await load_baseline_snapshot(snap_kvs, prefix)
+                try:
+                    baseline_state, old_shards = await load_baseline_snapshot(snap_kvs, prefix)
+                except CorruptSnapshotError as exc:
+                    store_summaries.append({"store": canon_dom, "status": "baseline_corrupt", "error": str(exc)})
+                    continue
                 if baseline_state is None:
                     store_summaries.append({"store": canon_dom, "status": "no_baseline"})
                     continue
-                res = extract_store_products(http_client, raw_store, max_products=args.max_products, include_body_html=False)
+                acc = DriftAccumulator(baseline_state, store_domain=canon_dom, max_variants=DRIFT_MAX_VARIANTS)
+                res = extract_store_products(
+                    http_client,
+                    raw_store,
+                    max_products=args.max_products,
+                    include_body_html=False,
+                    on_page=acc.add_page,
+                )
                 if res.status == "tier3_blocked":
                     store_summaries.append({"store": res.store_domain, "status": "tier3_blocked", "tier3_reason": res.tier3_reason, "error": res.error})
                     continue
-                comp = compute_store_drift(baseline_state, res.products, store_domain=res.store_domain, truncated=res.truncated)
-                pend_shards = await write_pending_next(snap_kvs, prefix, comp.candidate_state)
-                output_records.extend(comp.drift_events)
-                promoted = apply_delivered_changes(
-                    baseline_state,
-                    comp.drift_events,
-                    {ev["product_id"] for ev in comp.drift_events},
-                    next_miss_streaks=comp.next_miss_streaks,
-                    cleared_miss_vids=comp.cleared_miss_vids,
-                )
+                if res.status != "extracted":
+                    store_summaries.append(
+                        {"store": res.store_domain, "status": "empty_scan_skipped", "incomplete_reason": res.incomplete_reason}
+                    )
+                    continue
+                acc.store_domain = res.store_domain or acc.store_domain
+                scan_incomplete = bool(res.truncated or res.deadline_reached or acc.capped)
+                comp = acc.finalize(truncated=scan_incomplete)
+                candidate_state = comp.build_candidate_state()
+                pend_shards = await write_pending_next(snap_kvs, prefix, candidate_state)
+                del candidate_state
+                output_records.extend(comp.iter_events())
+                promoted = comp.promote(set(comp.product_ids))
                 await write_baseline_snapshot(snap_kvs, prefix, promoted, previous_shard_count=old_shards)
                 await clear_pending_next(snap_kvs, prefix, pend_shards)
                 store_summaries.append(
@@ -1139,8 +1275,9 @@ def run_local_cli(argv: list[str] | None = None) -> int:
                         "store": res.store_domain,
                         "status": "extracted",
                         "tier": res.tier,
-                        "drift_events": len(comp.drift_events),
-                        "truncated": res.truncated,
+                        "drift_events": comp.event_count,
+                        "truncated": scan_incomplete,
+                        "incomplete_reason": res.incomplete_reason,
                     }
                 )
             else:
@@ -1155,24 +1292,42 @@ def run_local_cli(argv: list[str] | None = None) -> int:
                     continue
                 if not args.baseline:
                     output_records.extend(res.products)
-                if snap_kvs is not None and res.products:
-                    _old, old_shards = await load_baseline_snapshot(snap_kvs, prefix)
-                    await write_baseline_snapshot(
-                        snap_kvs,
-                        prefix,
-                        snapshot_from_products(canon_dom, res.products),
-                        previous_shard_count=old_shards,
-                    )
+                # Same baseline policy as the Actor: only a COMPLETE scan may define a baseline; --baseline re-records
+                # explicitly, a plain full run only seeds a missing baseline and never overwrites an existing one.
+                scan_complete = bool(
+                    res.status == "extracted"
+                    and res.products
+                    and not res.truncated
+                    and not res.deadline_reached
+                    and sum(len(p.get("variants") or []) for p in res.products) <= DRIFT_MAX_VARIANTS
+                )
+                baseline_action = "not_requested"
+                if snap_kvs is not None:
+                    if not scan_complete:
+                        baseline_action = "skipped_incomplete_scan"
+                    else:
+                        existing_shards = await baseline_shard_count(snap_kvs, prefix)
+                        if args.baseline or existing_shards is None:
+                            await write_baseline_snapshot(
+                                snap_kvs,
+                                prefix,
+                                snapshot_from_products(canon_dom, res.products),
+                                previous_shard_count=existing_shards or 0,
+                            )
+                            baseline_action = "recorded" if args.baseline else "seeded"
+                        else:
+                            baseline_action = "kept_existing"
                 store_summaries.append(
                     {
                         "store": res.store_domain,
-                        "status": "baseline_recorded" if args.baseline else res.status,
+                        "status": ("baseline_recorded" if baseline_action == "recorded" else "baseline_not_recorded") if args.baseline else res.status,
                         "tier": res.tier,
                         "products_count": len(res.products),
                         "truncated": res.truncated,
+                        "incomplete_reason": res.incomplete_reason,
+                        "baseline_action": baseline_action,
                     }
                 )
-
     asyncio.run(_run_local())
     print(json.dumps({"stores": store_summaries, "items": output_records}, ensure_ascii=False, indent=2))
     return 0

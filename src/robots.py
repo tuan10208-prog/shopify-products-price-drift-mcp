@@ -139,7 +139,9 @@ class RobotsPolicy:
             for agent in agents:
                 if agent == "*":
                     has_wildcard = True
-                elif agent == ua_tok or (agent and agent in ua_tok):
+                elif agent and agent == ua_tok:
+                    # RFC 9309 section 2.2.1: exact case-insensitive product-token equality (no substring match,
+                    # so 'User-agent: shopify' or 'monitor' groups never apply to us).
                     best_len = max(best_len, len(agent))
             if best_len > 0:
                 specific_matches.append((best_len, rules))

@@ -12,7 +12,7 @@
     "runDiagnosticsJson": {
       "type": "string",
       "title": "Run Diagnostics JSON",
-      "description": "Per-store extraction tier, status (extracted/no_baseline/recovered_uncertain/tier3_blocked), truncation flags, and comparison metrics.",
+      "description": "Per-store extraction tier, status (extracted/no_baseline/recovered_uncertain/tier3_blocked/empty_scan_skipped/baseline_corrupt/baseline_exceeds_variant_cap/baseline_recorded/baseline_not_recorded), truncation flags with incomplete_reason, baseline_action, and comparison metrics.",
       "template": "{{links.apiDefaultKeyValueStoreUrl}}/records/RUN_DIAGNOSTICS.json"
     },
     "driftReport": {

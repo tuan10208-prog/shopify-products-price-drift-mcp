@@ -40,7 +40,7 @@
     "baselineOnly": {
       "title": "Baseline Only (Record Snapshot Without Charging Result Events)",
       "type": "boolean",
-      "description": "Batch-only: capture current variant snapshots into named KV storage without pushing product records or charging result events.",
+      "description": "Batch-only: explicitly (re)record the baseline snapshot in named KV storage without pushing product records or charging result events. Written ONLY if the scan was complete (not truncated, no maxProducts cap, within the 60,000-variant drift cap). A normal full run only seeds a missing baseline and never overwrites an existing one.",
       "default": false
     },
     "includeBodyHtml": {

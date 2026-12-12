@@ -41,8 +41,11 @@ MAX_REQUESTS_PER_SEC_PER_HOST = 1.0
 MAX_DECOMPRESSED_BYTES = 35 * 1024 * 1024  # 35 MB hard decompressed ceiling
 MAX_COMPRESSED_BYTES = 35 * 1024 * 1024    # 35 MB wire ceiling
 STREAM_CHUNK_BYTES = 64 * 1024             # 64 KB chunks
-MAX_RETRY_AFTER_SECS = 30.0
+MAX_RETRY_AFTER_SECS = 30.0  # absolute ceiling for a single honoured Retry-After (never exceeded)
 MAX_429_RETRIES = 2
+# Total time a single request may sleep on 429/503+Retry-After. Keeps the Tier-3 halt well under ~2s of
+# deliberate sleeping: a Retry-After that does not fit in the remaining budget halts immediately instead of waiting.
+MAX_429_SLEEP_BUDGET_SECS = 1.9
 
 
 class ShopifyHttpError(RuntimeError):
@@ -390,6 +393,7 @@ class ShopifyHttpClient:
         current_pinned = pinned
         redirects_used = 0
         retry_429_count = 0
+        slept_429_secs = 0.0
         transient_err_count = 0
 
         while True:
@@ -428,15 +432,20 @@ class ShopifyHttpClient:
                     delay = (
                         retry_after
                         if retry_after is not None
-                        else min(1.0 * (retry_429_count + 1), MAX_RETRY_AFTER_SECS)
+                        else min(0.5 * (retry_429_count + 1), MAX_RETRY_AFTER_SECS)
                     )
-                    if delay > MAX_RETRY_AFTER_SECS or retry_429_count >= MAX_429_RETRIES:
+                    if (
+                        delay > MAX_RETRY_AFTER_SECS
+                        or retry_429_count >= MAX_429_RETRIES
+                        or slept_429_secs + delay > MAX_429_SLEEP_BUDGET_SECS
+                    ):
                         raise RateLimitedError(
                             f"Rate limited by {cur_host} after {retry_429_count} retries (HTTP {status}, Retry-After={delay:.1f}s)",
                             status=status,
                             retry_after=delay,
                         )
                     retry_429_count += 1
+                    slept_429_secs += delay
                     self.rate_limiter.apply_backoff(cur_host, delay)
                     self._sleeper(delay)
                     continue

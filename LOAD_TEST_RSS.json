@@ -41,5 +41,109 @@
       "is_error": false,
       "products_count": 100
     }
+  ],
+  "drift_batch_load_tests": [
+    {
+      "scenario": "drift_0pct_changed",
+      "catalog_products": 20000,
+      "variants_per_product": 3,
+      "catalog_variants": 60000,
+      "baseline_rss_mb_before_run": 43.77,
+      "peak_rss_mb": 67.04,
+      "peak_within_96mb": true,
+      "peak_within_256mb": true,
+      "elapsed_secs": 1.28,
+      "store_status": "extracted",
+      "truncated": false,
+      "products_extracted": 20000,
+      "drift_events_delivered": 0,
+      "products_delivered": 0,
+      "baseline_action": null,
+      "charges": {
+        "store_snapshot_compared": 1
+      }
+    },
+    {
+      "scenario": "drift_10pct_changed",
+      "catalog_products": 20000,
+      "variants_per_product": 3,
+      "catalog_variants": 60000,
+      "baseline_rss_mb_before_run": 41.97,
+      "peak_rss_mb": 69.58,
+      "peak_within_96mb": true,
+      "peak_within_256mb": true,
+      "elapsed_secs": 1.32,
+      "store_status": "extracted",
+      "truncated": false,
+      "products_extracted": 20000,
+      "drift_events_delivered": 2000,
+      "products_delivered": 0,
+      "baseline_action": null,
+      "charges": {
+        "store_snapshot_compared": 1,
+        "product_drift_detected": 2000
+      }
+    },
+    {
+      "scenario": "drift_100pct_changed",
+      "catalog_products": 20000,
+      "variants_per_product": 3,
+      "catalog_variants": 60000,
+      "baseline_rss_mb_before_run": 43.32,
+      "peak_rss_mb": 88.89,
+      "peak_within_96mb": true,
+      "peak_within_256mb": true,
+      "elapsed_secs": 1.59,
+      "store_status": "extracted",
+      "truncated": false,
+      "products_extracted": 20000,
+      "drift_events_delivered": 20000,
+      "products_delivered": 0,
+      "baseline_action": null,
+      "charges": {
+        "store_snapshot_compared": 1,
+        "product_drift_detected": 20000
+      }
+    },
+    {
+      "scenario": "full_seed_baseline",
+      "catalog_products": 20000,
+      "variants_per_product": 3,
+      "catalog_variants": 60000,
+      "baseline_rss_mb_before_run": 35.15,
+      "peak_rss_mb": 58.33,
+      "peak_within_96mb": true,
+      "peak_within_256mb": true,
+      "elapsed_secs": 1.17,
+      "store_status": "extracted",
+      "truncated": false,
+      "products_extracted": 20000,
+      "drift_events_delivered": 0,
+      "products_delivered": 20000,
+      "baseline_action": "seeded",
+      "charges": {
+        "product_extracted": 20000
+      }
+    },
+    {
+      "scenario": "full_over_variant_cap",
+      "catalog_products": 25000,
+      "variants_per_product": 4,
+      "catalog_variants": 100000,
+      "baseline_rss_mb_before_run": 35.24,
+      "peak_rss_mb": 52.82,
+      "peak_within_96mb": true,
+      "peak_within_256mb": true,
+      "elapsed_secs": 1.56,
+      "store_status": "extracted",
+      "truncated": false,
+      "products_extracted": 25000,
+      "drift_events_delivered": 0,
+      "products_delivered": 25000,
+      "baseline_action": "skipped_variant_cap",
+      "charges": {
+        "product_extracted": 25000
+      }
+    }
   ]
 }

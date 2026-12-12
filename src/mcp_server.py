@@ -162,6 +162,8 @@ def _call_get_shopify_products(
     }
     if res.tier3_reason:
         payload["tier3_reason"] = res.tier3_reason
+    if res.incomplete_reason:
+        payload["incomplete_reason"] = res.incomplete_reason
     if res.error:
         payload["error"] = res.error
     if charge_limit_reached:

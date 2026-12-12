@@ -27,6 +27,7 @@ from .robots import RobotsPolicy
 from .security import contains_xxe_declaration, is_domain_opted_out, normalize_store_url
 
 TIER1_PAGE_LIMIT = 250
+TIER1_MAX_PAGES = 400  # 100,000 products; guards against stores that loop/ignore ?page=
 TIER2_DEFAULT_MAX_PRODUCTS = 300
 TIER2_MAX_PRODUCTS_CAP = 1000
 STANDBY_DEFAULT_MAX_PRODUCTS = 100
@@ -61,6 +62,9 @@ class StoreExtractionResult:
     error: str | None = None
     elapsed_secs: float = 0.0
     pages_fetched: int = 0
+    # Why the scan is NOT a complete catalog snapshot (set whenever ``truncated`` is True), e.g.
+    # 'page_2:upstream_5xx', 'deadline_reached', 'max_products_reached', 'product_fetch_failed:3'.
+    incomplete_reason: str | None = None
 
 
 def format_decimal_price(value: Decimal) -> str:
@@ -623,11 +627,14 @@ def _extract_tier2_sitemap(
         del sm_resp
 
     # Follow child product sitemaps if sitemap_products_1.xml is a sitemapindex
+    sitemap_incomplete = False
     for child_url in child_sitemaps:
         if deadline is not None and time.monotonic() >= deadline:
+            sitemap_incomplete = True
             break
         child_path = urllib.parse.urlparse(child_url).path or "/"
         if not robots.is_allowed(child_path):
+            sitemap_incomplete = True
             continue
         try:
             c_resp = http_client.get_bytes(child_url, accept="application/xml,text/xml", accept_404=True)
@@ -652,6 +659,7 @@ def _extract_tier2_sitemap(
                     t0=t0,
                     pages_fetched=pages_fetched,
                 )
+            sitemap_incomplete = True  # a child sitemap could not be read => handle list is partial
 
     if not handles:
         return _tier3_halt(
@@ -674,16 +682,22 @@ def _extract_tier2_sitemap(
     saw_robots_skip = False
     used_js = False
     used_jsonld = False
+    incomplete_reason: str | None = "sitemap_incomplete" if sitemap_incomplete else None
+    failed_handles = 0
+    if sitemap_incomplete:
+        truncated = True
 
     for handle in target_handles:
         if deadline is not None and time.monotonic() >= deadline:
             deadline_reached = True
             truncated = True
+            incomplete_reason = "deadline_reached"
             break
 
         js_path = f"/products/{urllib.parse.quote(handle, safe='-_.~')}.js"
         html_path = f"/products/{urllib.parse.quote(handle, safe='-_.~')}"
         prod_doc: dict[str, Any] | None = None
+        handle_failed = False
 
         if robots.is_allowed(js_path):
             try:
@@ -714,6 +728,7 @@ def _extract_tier2_sitemap(
                 )
             except ShopifyHttpError:
                 prod_doc = None
+                handle_failed = True
         else:
             saw_robots_skip = True
 
@@ -732,6 +747,8 @@ def _extract_tier2_sitemap(
                     )
                     if prod_doc is not None:
                         used_jsonld = True
+                    else:
+                        handle_failed = True
                 del html_resp
             except (RateLimitedError, WAFBlockedError, SecurityBlockedError, PayloadTooLargeError) as exc:
                 reason, msg = _classify_http_exception(exc)
@@ -746,6 +763,10 @@ def _extract_tier2_sitemap(
                 )
             except ShopifyHttpError:
                 prod_doc = None
+                handle_failed = True
+
+        if prod_doc is None and handle_failed:
+            failed_handles += 1
 
         if prod_doc is not None:
             pid = prod_doc["product_id"]
@@ -756,9 +777,17 @@ def _extract_tier2_sitemap(
                 keep_going = on_page([prod_doc])
                 if not keep_going:
                     truncated = True
+                    incomplete_reason = "consumer_stopped"
                     break
             else:
                 products.append(prod_doc)
+
+    if failed_handles and not truncated:
+        # Some sitemap handles could not be fetched/parsed (5xx, network, unparsable HTML): the snapshot is partial.
+        truncated = True
+        incomplete_reason = f"product_fetch_failed:{failed_handles}"
+    if truncated and incomplete_reason is None:
+        incomplete_reason = "max_products_reached"
 
     if not seen_product_ids:
         reason = "robots_disallowed" if saw_robots_skip else "hydrogen_or_no_public_catalog"
@@ -783,6 +812,7 @@ def _extract_tier2_sitemap(
         total_products_returned=len(seen_product_ids),
         truncated=truncated,
         deadline_reached=deadline_reached,
+        incomplete_reason=incomplete_reason,
         elapsed_secs=round(time.monotonic() - t0, 4),
         pages_fetched=pages_fetched,
     )
@@ -861,19 +891,31 @@ def extract_store_products(
     pages_fetched = 0
     truncated = False
     deadline_reached = False
+    incomplete_reason: str | None = None
+    scan_complete = False  # True ONLY when Shopify itself signalled the end of the catalog (empty / short page)
     page = 1
+
+    def _page_failure(page_no: int, reason: str) -> str:
+        return f"page_{page_no}:{reason}"
 
     while True:
         if deadline is not None and time.monotonic() >= deadline:
             deadline_reached = True
-            if pages_fetched > 0:
-                truncated = True
+            truncated = True
+            incomplete_reason = "deadline_reached"
+            break
+
+        if page > TIER1_MAX_PAGES:
+            truncated = True
+            incomplete_reason = "max_pages_reached"
             break
 
         page_limit = TIER1_PAGE_LIMIT
         if max_products is not None:
             remaining = max_products - len(seen_product_ids)
             if remaining <= 0:
+                truncated = True
+                incomplete_reason = "max_products_reached"
                 break
 
         page_path = f"/products.json?limit={page_limit}&page={page}"
@@ -889,6 +931,7 @@ def extract_store_products(
                     pages_fetched=pages_fetched,
                 )
             truncated = True
+            incomplete_reason = _page_failure(page, "robots_disallowed")
             break
 
         def _process_page(raw_doc: Any) -> tuple[list[dict[str, Any]], int]:
@@ -927,6 +970,9 @@ def extract_store_products(
                     t0=t0,
                     pages_fetched=pages_fetched,
                 )
+            # Mid-scan garbage (HTML / schema change): the scan is NOT complete.
+            truncated = True
+            incomplete_reason = _page_failure(page, "invalid_catalog_response")
             break
         except ShopifyHttpError as exc:
             # Invalid JSON on HTTP 200 (e.g. HTML Hydrogen SPA or Shopify password page)
@@ -951,18 +997,12 @@ def extract_store_products(
                     t0=t0,
                     pages_fetched=pages_fetched,
                 )
-            if reason in ("waf_or_forbidden_403", "rate_limited_429", "security_blocked", "payload_too_large_35mb"):
-                return _tier3_halt(
-                    input_raw=raw_store_url,
-                    store_url=store_url,
-                    store_domain=store_domain,
-                    reason=reason,
-                    error=msg,
-                    t0=t0,
-                    pages_fetched=pages_fetched,
-                )
+            # Page >= 2 failed (5xx / 403 / 429 / oversize / invalid JSON): earlier pages were already handed to
+            # the caller, so stop immediately and report an INCOMPLETE scan (never a full one).
+            truncated = True
+            incomplete_reason = _page_failure(page, reason)
             break
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             reason, msg = _classify_http_exception(exc)
             if page == 1:
                 return _tier3_halt(
@@ -974,6 +1014,8 @@ def extract_store_products(
                     t0=t0,
                     pages_fetched=pages_fetched,
                 )
+            truncated = True
+            incomplete_reason = _page_failure(page, reason)
             break
 
         pages_fetched += 1
@@ -990,6 +1032,8 @@ def extract_store_products(
                     t0=t0,
                     pages_fetched=pages_fetched,
                 )
+            truncated = True
+            incomplete_reason = _page_failure(page, "password_page")
             break
 
         # Tier-2 runs ONLY when Tier-1 returns HTTP 404 on page 1.
@@ -1008,10 +1052,15 @@ def extract_store_products(
                 pages_fetched=pages_fetched,
             )
 
+        if not isinstance(resp.data, tuple):
+            truncated = True
+            incomplete_reason = _page_failure(page, "invalid_catalog_response")
+            break
         page_products, raw_len = resp.data
         del resp
 
         if raw_len == 0:
+            scan_complete = True
             break
 
         page_deduped: list[dict[str, Any]] = []
@@ -1023,6 +1072,7 @@ def extract_store_products(
             if max_products is not None and len(seen_product_ids) >= max_products:
                 hit_cap = True
                 truncated = True
+                incomplete_reason = "max_products_reached"
                 break
             seen_product_ids.add(pid)
             page_deduped.append(prod)
@@ -1034,21 +1084,35 @@ def extract_store_products(
                 keep_going = on_page(page_deduped)
                 if not keep_going:
                     truncated = True
+                    incomplete_reason = "consumer_stopped"
                     del page_deduped
                     break
             else:
                 products.extend(page_deduped)
+        stalled = not page_deduped and raw_len >= page_limit and not hit_cap
         del page_deduped
 
         if hit_cap:
             break
+        if stalled:
+            # A full page without a single new product id means the store ignores ?page= (or loops):
+            # never claim completeness and never spin forever.
+            truncated = True
+            incomplete_reason = _page_failure(page, "pagination_not_advancing")
+            break
         if raw_len < page_limit:
+            scan_complete = True
             break
         if max_products is not None and len(seen_product_ids) >= max_products:
             # Stopped right on page boundary at maxProducts with a full 250-item page.
             truncated = True
+            incomplete_reason = "max_products_reached"
             break
         page += 1
+
+    if not scan_complete:
+        # Every non-complete exit path above sets truncated=True; keep this invariant explicit.
+        truncated = True
 
     if not seen_product_ids:
         return StoreExtractionResult(
@@ -1059,8 +1123,9 @@ def extract_store_products(
             tier="tier1_products_json",
             products=[],
             total_products_returned=0,
-            truncated=False,
+            truncated=truncated,
             deadline_reached=deadline_reached,
+            incomplete_reason=incomplete_reason,
             elapsed_secs=round(time.monotonic() - t0, 4),
             pages_fetched=pages_fetched,
         )
@@ -1075,6 +1140,7 @@ def extract_store_products(
         total_products_returned=len(seen_product_ids),
         truncated=truncated,
         deadline_reached=deadline_reached,
+        incomplete_reason=incomplete_reason,
         elapsed_secs=round(time.monotonic() - t0, 4),
         pages_fetched=pages_fetched,
     )

@@ -249,7 +249,14 @@ def run_load_test(*, concurrency: int = 4, max_products: int = 100, catalog_prod
         "workers": sorted(results, key=lambda x: x["worker"]),
     }
 
-    LOAD_TEST_OUTPUT.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    existing: dict[str, Any] = {}
+    if LOAD_TEST_OUTPUT.is_file():
+        try:
+            existing = json.loads(LOAD_TEST_OUTPUT.read_text(encoding="utf-8"))
+        except ValueError:
+            existing = {}
+    existing.update(report)  # keep sibling sections such as drift_batch_load_tests
+    LOAD_TEST_OUTPUT.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
     return report
 
 
