@@ -41,7 +41,7 @@ Extract **normalized Shopify products, Decimal-accurate prices, compare-at price
 
 ## Pay-Per-Event (PPE) Pricing — Optional Cloud Hosting
 
-> **Free MIT Local Edition vs. Optional Cloud:** Local **stdio MCP** (`python -m src.mcp_server`) and **local CLI** (`python -m src.main`) are **100% free and open-source under the [MIT License](https://github.com/tuan10208-prog/shopify-products-price-drift-mcp/blob/main/LICENSE)** (zero credits). Hosted **Apify Store** execution ([`apify.com/aurelia-labs/shopify-products-price-drift-mcp`](https://apify.com/aurelia-labs/shopify-products-price-drift-mcp)) bills per event. The table lists the prices **declared in [`.actor/pay_per_event.json`](https://github.com/tuan10208-prog/shopify-products-price-drift-mcp/blob/main/.actor/pay_per_event.json)** (no `apify-default-dataset-item`). They are **not yet read back from a live Actor**: the Actor has not been created, and the publisher only confirms prices by `GET`-ing `pricingInfos` after creation. Until then the Store listing is authoritative:
+> **Free MIT Local Edition vs. Optional Cloud:** Local **stdio MCP** (`python -m src.mcp_server`) and **local CLI** (`python -m src.main`) are **100% free and open-source under the [MIT License](https://github.com/tuan10208-prog/shopify-products-price-drift-mcp/blob/main/LICENSE)** (zero credits). Hosted **Apify Store** execution ([`apify.com/aurelia-labs/shopify-products-price-drift-mcp`](https://apify.com/aurelia-labs/shopify-products-price-drift-mcp)) bills per event via [`.actor/pay_per_event.json`](https://github.com/tuan10208-prog/shopify-products-price-drift-mcp/blob/main/.actor/pay_per_event.json) (`PAY_PER_EVENT`, no `apify-default-dataset-item`):
 
 | Event | Price (USD) | Role | When Billed |
 |---|---:|---|---|
@@ -50,7 +50,22 @@ Extract **normalized Shopify products, Decimal-accurate prices, compare-at price
 | `store_snapshot_compared` | `$0.005` | Secondary Event (batch drift) | Per store compared against a valid baseline when `onlyChanges=true` (including 0-change comparisons). |
 | `product_drift_detected` | `$0.0008` | Secondary Event (batch drift) | Per product-level drift event (containing `variant_changes[]`) when `onlyChanges=true`. |
 
-> **Billing Transparency:** `no_baseline` and Tier-3 halts charge **zero result events** (`product_extracted`, `store_snapshot_compared`, `product_drift_detected`); platform startup fees (`apify-actor-start`) may still apply on batch runs (`no_baseline/Tier-3 không tính result event nào; phí khởi động nền tảng có thể áp dụng ở batch`).
+> **Billing Transparency:** `no_baseline` and Tier-3 halts charge **zero result events** (`product_extracted`, `store_snapshot_compared`, `product_drift_detected`); platform startup fees (`apify-actor-start`) may still apply on batch runs.
+
+---
+
+## Open Benchmark (Real 0-Credit CLI & Streaming Memory Evidence)
+
+Reproducible 0-credit CLI & load measurements from [`evidence/smoke_live.json`](https://github.com/tuan10208-prog/shopify-products-price-drift-mcp/blob/main/evidence/smoke_live.json) and [`LOAD_TEST_RSS.json`](https://github.com/tuan10208-prog/shopify-products-price-drift-mcp/blob/main/LOAD_TEST_RSS.json) (`<= 256 MB` container ceiling):
+
+| Benchmark / Scenario | Scope | Elapsed | Peak RSS | Result |
+|---|---|---:|---:|---|
+| Live CLI (`scripts/smoke_live.py`, `2026-12-12T10:59:37Z`) | `www.allbirds.com` (`50` products, `tier1_products_json`) | 1.382s | 37.15 MB | `status=extracted`, `0` schema errors |
+| Drift `0%` changed (`scripts/load_test_drift.py`) | `20,000` products × `3` (`60,000` variants) | 1.28s | 67.04 MB | `0` drift events, `<= 96 MB` |
+| Drift `10%` changed (`scripts/load_test_drift.py`) | `20,000` products × `3` (`60,000` variants) | 1.32s | 69.58 MB | `2000` drift events, `<= 96 MB` |
+| Drift `100%` worst case (`scripts/load_test_drift.py`) | `20,000` products × `3` (`60,000` variants) | 1.59s | 88.89 MB | `20000` drift events, `<= 96 MB` |
+| Full seed baseline (`scripts/load_test_drift.py`) | `20,000` products × `3` (`60,000` variants) | 1.17s | 58.33 MB | `baseline_action=seeded` |
+| Standby MCP (`scripts/load_test_standby.py`) | `4` concurrent workers (`400` products) | 0.134s | 41.7 MB | `all_succeeded=true` |
 
 ---
 
