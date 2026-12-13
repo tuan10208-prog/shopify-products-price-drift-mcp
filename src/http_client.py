@@ -35,7 +35,10 @@ try:
 except Exception:
     _SSL_CTX = ssl.create_default_context()
 
-USER_AGENT = "AureliaShopifyMonitor/1.0 (+https://github.com/tuan10208-prog/shopify-products-price-drift-mcp)"
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 (AureliaShopifyMonitor/1.0)"
+)
 
 MAX_REQUESTS_PER_SEC_PER_HOST = 1.0
 MAX_DECOMPRESSED_BYTES = 35 * 1024 * 1024  # 35 MB hard decompressed ceiling
