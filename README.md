@@ -114,3 +114,13 @@ python -m src.main https://www.allbirds.com --only-changes --snapshot-dir ./snap
   }
 }
 ```
+
+---
+
+## ⚡ Ready-to-Import n8n Automation Template
+
+Automate competitor price and stock monitoring in 60 seconds with [`n8n_workflows/shopify_competitor_price_alert.json`](https://github.com/tuan10208-prog/shopify-products-price-drift-mcp/blob/main/n8n_workflows/shopify_competitor_price_alert.json):
+
+1. Open [Shopify Products, Prices & Inventory Scraper + Drift Monitor on Apify Store](https://apify.com/aurelia-labs/shopify-products-price-drift-mcp) and grab your API token (**Apify includes `$5/mo` in free platform credits** — enough for hundreds of scheduled drift checks at `$0.005`/store comparison + `$0.0008`/drifted product).
+2. In **n8n**, click **Workflows -> Import from File** and upload [`shopify_competitor_price_alert.json`](https://github.com/tuan10208-prog/shopify-products-price-drift-mcp/blob/main/n8n_workflows/shopify_competitor_price_alert.json).
+3. Set `APIFY_API_TOKEN` and `SLACK_WEBHOOK_URL` (or enable the optional Telegram node with `TELEGRAM_BOT_TOKEN` & `TELEGRAM_CHAT_ID`), seed your store baseline once with `baselineOnly: true`, and receive instant Slack/Telegram alerts whenever competitor prices, compare-at discounts, or stock availability change.
