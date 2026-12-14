@@ -1,0 +1,3 @@
+# Merchant opt-out domains (one domain per line, case-insensitive, # comments supported).
+# Any store matching an entry here (exact host, www-stripped domain, or subdomain) halts immediately in Tier-3 (< 2s) with zero requests and zero result charges.
+optout-example.myshopify.com

@@ -10,11 +10,14 @@ from __future__ import annotations
 
 import argparse
 import ast
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 import fnmatch
 import json
+import math
 import os
 from pathlib import Path
+import re
 import sys
 import tomllib
 from typing import Any
@@ -34,6 +37,15 @@ EXPECTED_SERVER_NAME = "io.github.tuan10208-prog/shopify-products-price-drift-mc
 EXPECTED_ICON_URL = (
     "https://raw.githubusercontent.com/tuan10208-prog/shopify-products-price-drift-mcp/main/assets/icon.png"
 )
+EXPECTED_MCPB_FILENAME = "shopify-products-price-drift-mcp.mcpb"
+PPE_TIER_KEYS: tuple[str, ...] = ("FREE", "BRONZE", "SILVER", "GOLD")
+EXPECTED_TIERED_PRODUCT_PRICES: dict[str, float] = {
+    "FREE": 0.0008,
+    "BRONZE": 0.0007,
+    "SILVER": 0.0006,
+    "GOLD": 0.0005,
+}
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _IGNORED_DIR_NAMES = frozenset(
     {
@@ -45,6 +57,8 @@ _IGNORED_DIR_NAMES = frozenset(
         "storage",
         "apify_storage",
         "evidence",
+        "dist",
+        "build",
     }
 )
 _IGNORED_FILE_NAMES = frozenset(
@@ -53,6 +67,7 @@ _IGNORED_FILE_NAMES = frozenset(
         "COMMERCIAL_VIABILITY_AUDIT.json",
         "WAR_ROOM_SPEC.md",
         "WAR_ROOM_SPEC_*.md",
+        "*.mcpb",
     }
 )
 
@@ -78,6 +93,67 @@ def _finds_manual_apify_start_charge(src_dir: Path) -> list[str]:
                 if isinstance(arg, ast.Constant) and arg.value == "apify-actor-start":
                     violations.append(f"{py_file.relative_to(src_dir.parent)}:{node.lineno}")
     return violations
+
+
+def _validate_ppe_event(
+    event_name: str,
+    cfg: Any,
+    *,
+    expected_flat: float,
+    expected_tiers: Mapping[str, float] | None,
+    expected_primary: bool,
+) -> list[str]:
+    errors: list[str] = []
+    if not isinstance(cfg, Mapping):
+        return [f"pay_per_event.json missing/invalid dict for {event_name}"]
+    if bool(cfg.get("isPrimaryEvent")) is not expected_primary:
+        errors.append(f"{event_name}.isPrimaryEvent must be {expected_primary}")
+
+    has_flat = cfg.get("eventPriceUsd") is not None
+    has_tiered = cfg.get("eventTieredPricingUsd") is not None
+    if has_flat and has_tiered:
+        errors.append(f"{event_name} cannot define both eventPriceUsd and eventTieredPricingUsd")
+        return errors
+    if not has_flat and not has_tiered:
+        errors.append(f"{event_name} must define eventPriceUsd or eventTieredPricingUsd")
+        return errors
+
+    if has_flat:
+        raw_price = cfg["eventPriceUsd"]
+        if isinstance(raw_price, bool) or not isinstance(raw_price, (int, float)) or not math.isfinite(float(raw_price)):
+            errors.append(f"{event_name}.eventPriceUsd must be a finite number")
+        elif abs(float(raw_price) - expected_flat) > 1e-12:
+            errors.append(f"{event_name}.eventPriceUsd must be ${expected_flat}, got {raw_price!r}")
+        return errors
+
+    tiers = cfg["eventTieredPricingUsd"]
+    if not isinstance(tiers, Mapping) or set(tiers.keys()) != set(PPE_TIER_KEYS):
+        errors.append(f"{event_name}.eventTieredPricingUsd must define exact 4 tiers {PPE_TIER_KEYS}")
+        return errors
+
+    parsed_prices: list[float] = []
+    for tier_key in PPE_TIER_KEYS:
+        entry = tiers[tier_key]
+        if not isinstance(entry, Mapping) or "tieredEventPriceUsd" not in entry:
+            errors.append(f"{event_name}.eventTieredPricingUsd.{tier_key} must wrap {{'tieredEventPriceUsd': ...}}")
+            return errors
+        raw_tp = entry["tieredEventPriceUsd"]
+        if isinstance(raw_tp, bool) or not isinstance(raw_tp, (int, float)) or not math.isfinite(float(raw_tp)):
+            errors.append(f"{event_name}.eventTieredPricingUsd.{tier_key} must be a finite number")
+            return errors
+        tp = float(raw_tp)
+        if tp < 0:
+            errors.append(f"{event_name}.eventTieredPricingUsd.{tier_key} must be >= 0")
+            return errors
+        if expected_tiers is not None and abs(tp - expected_tiers[tier_key]) > 1e-12:
+            errors.append(
+                f"{event_name}.eventTieredPricingUsd.{tier_key} must be {expected_tiers[tier_key]}, got {tp!r}"
+            )
+        parsed_prices.append(tp)
+
+    if any(parsed_prices[idx] < parsed_prices[idx + 1] for idx in range(len(parsed_prices) - 1)):
+        errors.append(f"{event_name}.eventTieredPricingUsd must be monotonically non-increasing FREE..GOLD")
+    return errors
 
 
 def validate_publish_bundle(root: Path) -> list[str]:
@@ -147,17 +223,36 @@ def validate_publish_bundle(root: Path) -> list[str]:
     ppe_cfg = _load_json(root / ".actor" / "pay_per_event.json")
     if "apify-default-dataset-item" in ppe_cfg:
         errors.append("pay_per_event.json must NOT include apify-default-dataset-item")
-    if (ppe_cfg.get("apify-actor-start") or {}).get("isOneTimeEvent") is not True:
-        errors.append("pay_per_event.json missing default apify-actor-start")
-    pe = ppe_cfg.get("product_extracted") or {}
-    if pe.get("eventPriceUsd") != 0.0008 or pe.get("isPrimaryEvent") is not True:
-        errors.append("product_extracted must be $0.0008 with isPrimaryEvent=true")
-    sc = ppe_cfg.get("store_snapshot_compared") or {}
-    if sc.get("eventPriceUsd") != 0.005 or sc.get("isPrimaryEvent") is not False:
-        errors.append("store_snapshot_compared must be $0.005 with isPrimaryEvent=false")
-    pd = ppe_cfg.get("product_drift_detected") or {}
-    if pd.get("eventPriceUsd") != 0.0008 or pd.get("isPrimaryEvent") is not False:
-        errors.append("product_drift_detected must be $0.0008 with isPrimaryEvent=false")
+    start_cfg = ppe_cfg.get("apify-actor-start") or {}
+    if start_cfg.get("isOneTimeEvent") is not True or abs(float(start_cfg.get("eventPriceUsd", -1)) - 0.00005) > 1e-12:
+        errors.append("pay_per_event.json missing default apify-actor-start ($0.00005, isOneTimeEvent=true)")
+    errors.extend(
+        _validate_ppe_event(
+            "product_extracted",
+            ppe_cfg.get("product_extracted"),
+            expected_flat=0.0008,
+            expected_tiers=EXPECTED_TIERED_PRODUCT_PRICES,
+            expected_primary=True,
+        )
+    )
+    errors.extend(
+        _validate_ppe_event(
+            "store_snapshot_compared",
+            ppe_cfg.get("store_snapshot_compared"),
+            expected_flat=0.005,
+            expected_tiers=None,
+            expected_primary=False,
+        )
+    )
+    errors.extend(
+        _validate_ppe_event(
+            "product_drift_detected",
+            ppe_cfg.get("product_drift_detected"),
+            expected_flat=0.0008,
+            expected_tiers=EXPECTED_TIERED_PRODUCT_PRICES,
+            expected_primary=False,
+        )
+    )
 
     manual_start = _finds_manual_apify_start_charge(root / "src")
     if manual_start:
@@ -178,12 +273,50 @@ def validate_publish_bundle(root: Path) -> list[str]:
 
     server_cfg = _load_json(root / "server.json")
     pyproject = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    proj_version = (pyproject.get("project") or {}).get("version")
     if server_cfg.get("name") != EXPECTED_SERVER_NAME:
         errors.append(f"server.json name must be {EXPECTED_SERVER_NAME!r}")
-    if server_cfg.get("version") != (pyproject.get("project") or {}).get("version"):
+    if server_cfg.get("version") != proj_version:
         errors.append("server.json version must match pyproject.toml")
     if {"type": "streamable-http", "url": EXPECTED_REMOTE_URL} not in (server_cfg.get("remotes") or []):
         errors.append("server.json missing expected remote URL")
+
+    icons = server_cfg.get("icons")
+    if icons is not None:
+        if not isinstance(icons, list) or not icons:
+            errors.append("server.json icons must be a non-empty list")
+        elif not any(
+            isinstance(ic, Mapping)
+            and ic.get("src") == EXPECTED_ICON_URL
+            and ic.get("mimeType") == "image/png"
+            and "512x512" in (ic.get("sizes") or [])
+            for ic in icons
+        ):
+            errors.append("server.json icons must include expected 512x512 PNG icon")
+
+    packages = server_cfg.get("packages")
+    if packages is not None:
+        if not isinstance(packages, list):
+            errors.append("server.json packages must be a list")
+        else:
+            for idx, pkg in enumerate(packages):
+                if not isinstance(pkg, Mapping):
+                    errors.append(f"server.json packages[{idx}] must be an object")
+                    continue
+                if pkg.get("registryType") == "mcpb":
+                    ident = str(pkg.get("identifier") or "")
+                    expected_suffix = f"/v{proj_version}/{EXPECTED_MCPB_FILENAME}"
+                    if not ident.startswith("https://") or not ident.endswith(expected_suffix):
+                        errors.append(
+                            f"server.json packages[{idx}].identifier must end with {expected_suffix!r}, got {ident!r}"
+                        )
+                    sha = pkg.get("fileSha256")
+                    if not isinstance(sha, str) or not _SHA256_RE.match(sha):
+                        errors.append(f"server.json packages[{idx}].fileSha256 must be 64 lowercase hex chars")
+                    if "registryBaseUrl" in pkg:
+                        errors.append(f"server.json packages[{idx}] must not declare registryBaseUrl for mcpb")
+                    if pkg.get("transport") != {"type": "stdio"}:
+                        errors.append(f"server.json packages[{idx}].transport must be {{'type': 'stdio'}}")
 
     return errors
 
@@ -191,7 +324,9 @@ def validate_publish_bundle(root: Path) -> list[str]:
 def collect_actor_source_files(root: Path) -> list[dict[str, str]]:
     files: list[dict[str, str]] = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in _IGNORED_DIR_NAMES)
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in _IGNORED_DIR_NAMES and not d.endswith(".egg-info")
+        )
         for fname in sorted(filenames):
             if (
                 fname in _IGNORED_FILE_NAMES
@@ -222,13 +357,32 @@ def build_ppe_pricing_info(
     for event_name, raw_cfg in ppe_manifest.items():
         if not include_synthetic_start and event_name.startswith("apify-"):
             continue
-        events[event_name] = {
+        entry: dict[str, Any] = {
             "eventTitle": str(raw_cfg["eventTitle"]),
             "eventDescription": str(raw_cfg["eventDescription"]),
-            "eventPriceUsd": float(raw_cfg["eventPriceUsd"]),
             "isPrimaryEvent": bool(raw_cfg.get("isPrimaryEvent", False)),
             "isOneTimeEvent": bool(raw_cfg.get("isOneTimeEvent", False)),
         }
+        tiered = raw_cfg.get("eventTieredPricingUsd")
+        if tiered is not None:
+            if raw_cfg.get("eventPriceUsd") is not None:
+                raise ValueError(f"{event_name} cannot define both eventPriceUsd and eventTieredPricingUsd")
+            if not isinstance(tiered, Mapping) or not tiered:
+                raise ValueError(f"{event_name}.eventTieredPricingUsd must be a non-empty mapping")
+            extra_tiers = set(tiered.keys()) - set(PPE_TIER_KEYS)
+            if extra_tiers:
+                raise ValueError(f"{event_name}.eventTieredPricingUsd has unsupported tiers: {sorted(extra_tiers)}")
+            clean_tiers: dict[str, dict[str, float]] = {}
+            for tier_key in PPE_TIER_KEYS:
+                if tier_key not in tiered:
+                    raise ValueError(f"{event_name}.eventTieredPricingUsd missing tier {tier_key!r}")
+                tier_val = tiered[tier_key]
+                raw_price = tier_val["tieredEventPriceUsd"] if isinstance(tier_val, Mapping) else tier_val
+                clean_tiers[tier_key] = {"tieredEventPriceUsd": float(raw_price)}
+            entry["eventTieredPricingUsd"] = clean_tiers
+        else:
+            entry["eventPriceUsd"] = float(raw_cfg["eventPriceUsd"])
+        events[event_name] = entry
     return {
         "pricingModel": "PAY_PER_EVENT",
         "apifyMarginPercentage": 0.2,

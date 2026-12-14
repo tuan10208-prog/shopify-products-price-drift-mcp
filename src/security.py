@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import importlib.resources
 import ipaddress
 from pathlib import Path
 import re
@@ -91,12 +92,26 @@ def is_myshopify_subdomain(host: str) -> bool:
 
 
 def load_optout_domains(optout_path: Path | None = None) -> frozenset[str]:
-    """Load lowercase opt-out domains from data/merchant_optout_domains.txt."""
-    path = optout_path or DEFAULT_OPTOUT_PATH
-    if not path.is_file():
-        return frozenset()
+    """Load lowercase opt-out domains from data/merchant_optout_domains.txt (or packaged src fallback)."""
+    if optout_path is not None:
+        if not optout_path.is_file():
+            return frozenset()
+        raw_text = optout_path.read_text(encoding="utf-8", errors="replace")
+    elif DEFAULT_OPTOUT_PATH.is_file():
+        raw_text = DEFAULT_OPTOUT_PATH.read_text(encoding="utf-8", errors="replace")
+    else:
+        packaged = Path(__file__).resolve().with_name("merchant_optout_domains.txt")
+        if packaged.is_file():
+            raw_text = packaged.read_text(encoding="utf-8", errors="replace")
+        else:
+            try:
+                res = importlib.resources.files("src").joinpath("merchant_optout_domains.txt")
+                raw_text = res.read_text(encoding="utf-8", errors="replace")
+            except (FileNotFoundError, ModuleNotFoundError, OSError):
+                return frozenset()
+
     domains: set[str] = set()
-    for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for raw_line in raw_text.splitlines():
         line = raw_line.split("#", 1)[0].strip().lower().rstrip(".")
         if not line:
             continue

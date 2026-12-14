@@ -14,7 +14,7 @@ Contract (stateless MULTI_TENANT Standby):
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from decimal import Decimal
 import inspect
 import threading
@@ -76,13 +76,15 @@ class StandbyBilling:
         required: bool,
         configured_events: set[str],
         event_prices: Mapping[str, Decimal],
+        tier_priced_events: Iterable[str] = (),
         max_total_charge_usd: Decimal | None,
         timeout: float = CHARGE_TIMEOUT_SECS,
     ) -> None:
         self._actor = actor_obj
         self._loop = loop
         self.required = required
-        self._configured = set(configured_events)
+        self._tier_priced: set[str] = {str(ev) for ev in tier_priced_events if isinstance(ev, str) and ev}
+        self._configured = set(configured_events) | self._tier_priced
         self._prices = dict(event_prices)
         self._max_total = max_total_charge_usd
         self._timeout = timeout
@@ -110,9 +112,14 @@ class StandbyBilling:
         return self.required and ((not self._configured) or event_name in self._configured)
 
     def is_ready(self) -> bool:
-        """True iff PPE charging is configured and Standby billable events have valid prices."""
-        return self.required and all(
-            ev in self._prices and self._prices[ev].is_finite() and self._prices[ev] >= 0 for ev in BILLABLE_EVENTS
+        """True iff PPE charging is configured and Standby billable events have valid flat or multi-tenant tier prices."""
+        if not self.required:
+            return False
+        is_mt = self.is_multi_tenant
+        return all(
+            (ev in self._prices and self._prices[ev].is_finite() and self._prices[ev] >= 0)
+            or (is_mt and ev in self._tier_priced)
+            for ev in BILLABLE_EVENTS
         )
 
     def session(self, request_id: str) -> "BillingSession":

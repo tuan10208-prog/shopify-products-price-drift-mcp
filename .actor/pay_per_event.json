@@ -9,7 +9,20 @@
   "product_extracted": {
     "eventTitle": "Product extracted",
     "eventDescription": "Per normalized Shopify product record extracted and delivered in full batch mode (onlyChanges=false) or Standby MCP.",
-    "eventPriceUsd": 0.0008,
+    "eventTieredPricingUsd": {
+      "FREE": {
+        "tieredEventPriceUsd": 0.0008
+      },
+      "BRONZE": {
+        "tieredEventPriceUsd": 0.0007
+      },
+      "SILVER": {
+        "tieredEventPriceUsd": 0.0006
+      },
+      "GOLD": {
+        "tieredEventPriceUsd": 0.0005
+      }
+    },
     "isPrimaryEvent": true,
     "isOneTimeEvent": false
   },
@@ -23,7 +36,20 @@
   "product_drift_detected": {
     "eventTitle": "Product drift detected",
     "eventDescription": "Per product-level price or stock availability drift record (with variant_changes[]) detected in batch drift mode.",
-    "eventPriceUsd": 0.0008,
+    "eventTieredPricingUsd": {
+      "FREE": {
+        "tieredEventPriceUsd": 0.0008
+      },
+      "BRONZE": {
+        "tieredEventPriceUsd": 0.0007
+      },
+      "SILVER": {
+        "tieredEventPriceUsd": 0.0006
+      },
+      "GOLD": {
+        "tieredEventPriceUsd": 0.0005
+      }
+    },
     "isPrimaryEvent": false,
     "isOneTimeEvent": false
   }

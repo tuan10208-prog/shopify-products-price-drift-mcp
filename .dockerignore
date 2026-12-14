@@ -6,6 +6,10 @@ snapshots
 storage
 apify_storage
 evidence
+dist
+*.mcpb
+build
+*.egg-info
 *.pyc
 .env
 WAR_ROOM_SPEC*.md

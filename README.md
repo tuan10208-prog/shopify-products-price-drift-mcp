@@ -4,6 +4,14 @@
 
 # Shopify Products, Prices & Inventory Scraper + Drift Monitor (`aurelia-labs/shopify-products-price-drift-mcp`)
 
+**Zero-Token Quick Try (1-Line Local MCP via `uvx` — no API token required):**
+
+```bash
+uvx --from git+https://github.com/tuan10208-prog/shopify-products-price-drift-mcp shopify-products-price-drift-mcp
+```
+
+One-click MCP Bundle: [`shopify-products-price-drift-mcp.mcpb`](https://github.com/tuan10208-prog/shopify-products-price-drift-mcp/releases/download/v1.1.0/shopify-products-price-drift-mcp.mcpb) (SHA-256 verified in [`server.json`](https://github.com/tuan10208-prog/shopify-products-price-drift-mcp/blob/main/server.json)).
+
 Extract **normalized Shopify products, Decimal-accurate prices, compare-at prices, and boolean stock availability** via pure HTTP (`<= 256MB` container RAM, zero browser overhead), and track **price/availability drift in batch mode (`onlyChanges`)** with crash-safe named KV snapshots — available both as a **100% free MIT local CLI / stdio MCP server** and an optional **Apify Pay-Per-Event & Multi-Tenant Standby `/mcp`** Actor.
 
 ---
@@ -46,9 +54,9 @@ Extract **normalized Shopify products, Decimal-accurate prices, compare-at price
 | Event | Price (USD) | Role | When Billed |
 |---|---:|---|---|
 | `apify-actor-start` | `$0.00005` | Platform startup (batch) | Managed automatically by Apify on batch run start (never manually charged in code). |
-| `product_extracted` | `$0.0008` | **Primary Event** | Per normalized product delivered in full batch mode (`onlyChanges=false`) or Standby `get_shopify_products`. |
+| `product_extracted` | `$0.0008` (Free) / `$0.0007` (Bronze) / `$0.0006` (Silver) / `$0.0005` (Gold) | **Primary Event** | Per normalized product delivered in full batch mode (`onlyChanges=false`) or Standby `get_shopify_products`. |
 | `store_snapshot_compared` | `$0.005` | Secondary Event (batch drift) | Per store compared against a valid baseline when `onlyChanges=true` (including 0-change comparisons). |
-| `product_drift_detected` | `$0.0008` | Secondary Event (batch drift) | Per product-level drift event (containing `variant_changes[]`) when `onlyChanges=true`. |
+| `product_drift_detected` | `$0.0008` (Free) / `$0.0007` (Bronze) / `$0.0006` (Silver) / `$0.0005` (Gold) | Secondary Event (batch drift) | Per product-level drift event (containing `variant_changes[]`) when `onlyChanges=true`. |
 
 > **Billing Transparency:** `no_baseline` and Tier-3 halts charge **zero result events** (`product_extracted`, `store_snapshot_compared`, `product_drift_detected`); platform startup fees (`apify-actor-start`) may still apply on batch runs.
 

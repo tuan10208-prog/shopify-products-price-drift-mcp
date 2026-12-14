@@ -67,8 +67,10 @@ def _supports_kwarg(fn: Callable[..., Any], kwarg_name: str) -> bool:
     return False
 
 
-def _extract_pricing_state(actor: Any) -> tuple[bool | None, set[str], dict[str, Decimal], Decimal | None]:
-    """Inspect active pricing & max_total_charge_usd via Actor.get_charging_manager().get_pricing_info()."""
+def _extract_standby_pricing_state(
+    actor: Any,
+) -> tuple[bool | None, set[str], dict[str, Decimal], set[str], Decimal | None, bool | None]:
+    """Inspect active pricing, tier-priced events, max_total_charge_usd, and multi-tenant flag via ChargingManager."""
     env_max: Decimal | None = None
     raw_env_max = (os.environ.get("ACTOR_MAX_TOTAL_CHARGE_USD") or "").strip()
     if raw_env_max:
@@ -79,18 +81,35 @@ def _extract_pricing_state(actor: Any) -> tuple[bool | None, set[str], dict[str,
 
     get_cm = getattr(actor, "get_charging_manager", None)
     if not callable(get_cm):
-        return None, set(), {}, env_max
+        return None, set(), {}, set(), env_max, None
     try:
         cm = get_cm()
+    except Exception:
+        return None, set(), {}, set(), env_max, None
+
+    raw_mt = getattr(cm, "is_multi_tenant", None)
+    cm_is_multi_tenant = raw_mt if isinstance(raw_mt, bool) else None
+
+    tier_priced_events: set[str] = set()
+    raw_tier = getattr(cm, "_tier_priced_events", None) or set()
+    if not isinstance(raw_tier, (str, bytes)):
+        try:
+            for ev in raw_tier:
+                if isinstance(ev, str) and ev.strip():
+                    tier_priced_events.add(ev.strip())
+        except TypeError:
+            pass
+
+    try:
         get_info = getattr(cm, "get_pricing_info", None)
         if not callable(get_info):
-            return None, set(), {}, env_max
+            return None, set(tier_priced_events), {}, tier_priced_events, env_max, cm_is_multi_tenant
         pricing_info = get_info()
     except Exception:
-        return None, set(), {}, env_max
+        return None, set(tier_priced_events), {}, tier_priced_events, env_max, cm_is_multi_tenant
 
     if pricing_info is None:
-        return None, set(), {}, env_max
+        return None, set(tier_priced_events), {}, tier_priced_events, env_max, cm_is_multi_tenant
 
     if isinstance(pricing_info, Mapping):
         raw_is_ppe = pricing_info.get("is_pay_per_event")
@@ -127,7 +146,7 @@ def _extract_pricing_state(actor: Any) -> tuple[bool | None, set[str], dict[str,
         if d_raw.is_finite():
             max_usd = d_raw if max_usd is None else min(max_usd, d_raw)
 
-    configured_events: set[str] = set()
+    configured_events: set[str] = set(tier_priced_events)
     event_prices: dict[str, Decimal] = {}
     if isinstance(events_map, Mapping):
         for name, val in events_map.items():
@@ -139,16 +158,25 @@ def _extract_pricing_state(actor: Any) -> tuple[bool | None, set[str], dict[str,
                     d_val = Decimal(str(val))
                     if d_val.is_finite():
                         event_prices[name] = d_val
-                elif isinstance(val, Mapping) and val.get("eventPriceUsd") is not None:
-                    raw_ev_price = val["eventPriceUsd"]
-                    if not isinstance(raw_ev_price, bool):
-                        try:
-                            d_val = Decimal(str(raw_ev_price))
-                            if d_val.is_finite():
-                                event_prices[name] = d_val
-                        except InvalidOperation:
-                            pass
+                elif isinstance(val, Mapping):
+                    if val.get("eventPriceUsd") is not None:
+                        raw_ev_price = val["eventPriceUsd"]
+                        if not isinstance(raw_ev_price, bool):
+                            try:
+                                d_val = Decimal(str(raw_ev_price))
+                                if d_val.is_finite():
+                                    event_prices[name] = d_val
+                            except InvalidOperation:
+                                pass
+                    elif val.get("eventTieredPricingUsd") is not None or val.get("event_tiered_pricing_usd") is not None:
+                        tier_priced_events.add(name)
 
+    return is_ppe, configured_events, event_prices, tier_priced_events, max_usd, cm_is_multi_tenant
+
+
+def _extract_pricing_state(actor: Any) -> tuple[bool | None, set[str], dict[str, Decimal], Decimal | None]:
+    """Inspect active pricing & max_total_charge_usd via Actor.get_charging_manager().get_pricing_info()."""
+    is_ppe, configured_events, event_prices, _tier_priced, max_usd, _is_mt = _extract_standby_pricing_state(actor)
     return is_ppe, configured_events, event_prices, max_usd
 
 
@@ -268,10 +296,17 @@ def _fetch_run_tenancy() -> str:
 class _TenancyProbe:
     """Resolve run tenancy OFF the request path so /health stays O(1)."""
 
-    def __init__(self, fetcher: Callable[[], str] | None = None, *, retry_secs: float = 20.0) -> None:
+    def __init__(
+        self,
+        fetcher: Callable[[], str] | None = None,
+        *,
+        retry_secs: float = 20.0,
+        initial_value: str = "UNKNOWN",
+    ) -> None:
         self._fetcher = fetcher or _fetch_run_tenancy
         self._retry_secs = retry_secs
-        self._value = "UNKNOWN"
+        norm_init = _normalize_tenancy(initial_value)
+        self._value = norm_init if norm_init != "UNKNOWN" else "UNKNOWN"
         self._last_attempt = float("-inf")
         self._inflight = False
         self._lock = threading.Lock()
@@ -310,17 +345,30 @@ def build_standby_http_server(
 ) -> ThreadingHTTPServer:
     """Create a stdlib ThreadingHTTPServer serving Apify readiness probes and stateless /mcp Streamable HTTP."""
     shared_client = client or ShopifyHttpClient()
-    is_ppe, configured_events, event_prices, max_total_charge_usd = _extract_pricing_state(actor_obj)
+    (
+        is_ppe,
+        configured_events,
+        event_prices,
+        tier_priced_events,
+        max_total_charge_usd,
+        cm_is_multi_tenant,
+    ) = _extract_standby_pricing_state(actor_obj)
     billing = StandbyBilling(
         actor_obj,
         loop,
         required=hasattr(actor_obj, "charge") and is_ppe is True,
         configured_events=configured_events,
         event_prices=event_prices,
+        tier_priced_events=tier_priced_events,
         max_total_charge_usd=max_total_charge_usd,
     )
     billable_tool = "get_shopify_products"
-    probe = tenancy_probe if tenancy_probe is not None else _TenancyProbe()
+    if tenancy_probe is not None:
+        probe = tenancy_probe
+    elif cm_is_multi_tenant is True:
+        probe = _TenancyProbe(initial_value="MULTI_TENANT")
+    else:
+        probe = _TenancyProbe()
     tools_semaphore = threading.BoundedSemaphore(4)
 
     class _StandbyMCPHandler(BaseHTTPRequestHandler):

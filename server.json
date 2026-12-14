@@ -3,12 +3,31 @@
   "name": "io.github.tuan10208-prog/shopify-products-price-drift-mcp",
   "title": "Shopify Products, Prices & Drift Monitor (MCP)",
   "description": "Pure-HTTP Shopify products, prices, stock availability & batch drift monitor MCP.",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "websiteUrl": "https://apify.com/aurelia-labs/shopify-products-price-drift-mcp",
   "repository": {
     "url": "https://github.com/tuan10208-prog/shopify-products-price-drift-mcp",
     "source": "github"
   },
+  "icons": [
+    {
+      "src": "https://raw.githubusercontent.com/tuan10208-prog/shopify-products-price-drift-mcp/main/assets/icon.png",
+      "mimeType": "image/png",
+      "sizes": [
+        "512x512"
+      ]
+    }
+  ],
+  "packages": [
+    {
+      "registryType": "mcpb",
+      "identifier": "https://github.com/tuan10208-prog/shopify-products-price-drift-mcp/releases/download/v1.1.0/shopify-products-price-drift-mcp.mcpb",
+      "fileSha256": "79236112ef48f62b427ba41879cda7825bab25e587adc63a4c471ec0a11413c9",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ],
   "remotes": [
     {
       "type": "streamable-http",

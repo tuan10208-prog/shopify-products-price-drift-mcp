@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "shopify-products-price-drift-mcp"
-version = "1.0.0"
+version = "1.1.0"
 description = "Pure-HTTP Shopify products, prices, boolean availability extractor and batch KV drift monitor with JSON-RPC stdio and stateless Apify Standby MCP."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -26,3 +26,6 @@ shopify-products-price-drift = "src.main:run_local_cli"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["src*"]
+
+[tool.setuptools.package-data]
+src = ["merchant_optout_domains.txt"]

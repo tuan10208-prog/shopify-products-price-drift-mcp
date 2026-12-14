@@ -10,7 +10,7 @@
     "AUTOMATION",
     "MCP_SERVERS"
   ],
-  "version": "1.0",
+  "version": "1.1",
   "buildTag": "latest",
   "usesStandbyMode": true,
   "webServerMcpPath": "/mcp",

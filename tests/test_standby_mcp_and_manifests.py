@@ -7,21 +7,32 @@ import asyncio
 from decimal import Decimal
 import json
 from pathlib import Path
+import shutil
+import struct
 import sys
+import tempfile
 import threading
 import time
+import tomllib
 from typing import Any
 import unittest
 from unittest.mock import MagicMock, patch
 import urllib.error
 import urllib.request
+import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from scripts.publish_apify_ppe import collect_actor_source_files, validate_publish_bundle  # noqa: E402
-from src.main import _TenancyProbe, _run_actor_session, build_standby_http_server, run_local_cli  # noqa: E402
-from src.mcp_server import SUPPORTED_PROTOCOL_VERSIONS, handle_mcp_request, process_line  # noqa: E402
+from apify import Configuration  # noqa: E402
+from apify._charging import ChargingManagerImplementation  # noqa: E402
+from apify_client._models import PayPerEventActorPricingInfo  # noqa: E402
+from scripts.build_mcpb import FIXED_ZIP_TIME, build_mcpb  # noqa: E402
+from scripts.publish_apify_ppe import build_ppe_pricing_info, collect_actor_source_files, validate_publish_bundle  # noqa: E402
+from src import __version__ as PKG_VERSION  # noqa: E402
+from src import security as sec_mod  # noqa: E402
+from src.main import _TenancyProbe, _extract_pricing_state, _extract_standby_pricing_state, _run_actor_session, build_standby_http_server, run_local_cli  # noqa: E402
+from src.mcp_server import SERVER_VERSION, SUPPORTED_PROTOCOL_VERSIONS, handle_mcp_request, process_line  # noqa: E402
 from src.shopify_scraper import StoreExtractionResult  # noqa: E402
 from src.standby_billing import BillingError, StandbyBilling  # noqa: E402
 from tests.test_drift_kv_and_billing import _FakeChargeResult, _FakePricingInfo, _sample_product  # noqa: E402
@@ -34,11 +45,13 @@ class _StandbyActor:
         is_ppe: bool = True,
         is_multi_tenant: bool = False,
         events: dict[str, Decimal] | None = None,
+        tier_priced_events: set[str] | None = None,
         charge_impl: Any = None,
     ) -> None:
         self.calls: list[tuple[str, int, str | None]] = []
         self.detailed_calls: list[tuple[str, int, str | None, str | None]] = []
         self._is_multi_tenant = is_multi_tenant
+        self._tier_priced_events = set(tier_priced_events) if tier_priced_events is not None else set()
         self._pricing = _FakePricingInfo(
             "PAY_PER_EVENT" if is_ppe else "FREE",
             is_ppe,
@@ -50,9 +63,11 @@ class _StandbyActor:
     def get_charging_manager(self) -> Any:
         pricing = self._pricing
         is_mt = self._is_multi_tenant
+        tier_events = self._tier_priced_events
 
         class _CM:
             is_multi_tenant = is_mt
+            _tier_priced_events = tier_events
 
             def get_pricing_info(self_inner) -> Any:  # noqa: N805
                 return pricing
@@ -447,6 +462,131 @@ class StandbyStatelessAndBillingTests(unittest.TestCase):
         parse_err = json.loads(process_line("{bad json") or "{}")
         self.assertEqual(parse_err["error"]["code"], -32700)
 
+    def test_standby_billing_v2_tiered_ppe_health_fast_tenancy_and_mcp_charge(self) -> None:
+        # Simulate Apify 4.3.0 ChargingManager with per_event_prices={} + _tier_priced_events
+        actor = _StandbyActor(
+            is_ppe=True,
+            is_multi_tenant=True,
+            events={},
+            tier_priced_events={"product_extracted", "product_drift_detected"},
+        )
+        loop = asyncio.new_event_loop()
+        lt = threading.Thread(target=loop.run_forever, daemon=True)
+        lt.start()
+        self.addCleanup(lambda: (loop.call_soon_threadsafe(loop.stop), lt.join(timeout=5), loop.close()))
+
+        # Build WITHOUT passing tenancy_probe to verify fast t=0 MULTI_TENANT initialization without external HTTP
+        with patch("src.main._fetch_run_tenancy", side_effect=AssertionError("Must not poll API when cm.is_multi_tenant is True")):
+            server = build_standby_http_server(actor, host="127.0.0.1", port=0, loop=loop)
+        port = server.server_address[1]
+        st = threading.Thread(target=server.serve_forever, daemon=True)
+        st.start()
+        self.addCleanup(lambda: (server.shutdown(), server.server_close(), st.join(timeout=5)))
+
+        with patch.dict("os.environ", {"APIFY_IS_AT_HOME": "1", "APIFY_META_ORIGIN": "STANDBY"}):
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                health = json.loads(resp.read().decode("utf-8"))
+            self.assertIs(health["billing_ready"], True)
+            self.assertIs(health["billing_required"], True)
+            self.assertEqual(health["tenancy"], "MULTI_TENANT")
+
+            fake = _fake_extract(3)
+            with patch("src.mcp_server.extract_store_products", side_effect=fake):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/mcp",
+                    data=json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 91,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "get_shopify_products",
+                                "arguments": {"storeUrl": "https://www.allbirds.com"},
+                            },
+                        }
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Actor-Request-ID": "tier-req-1"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    self.assertEqual(resp.status, 200)
+                    rpc = json.loads(resp.read().decode("utf-8"))
+            self.assertFalse(rpc["result"]["isError"])
+            inner = json.loads(rpc["result"]["content"][0]["text"])
+            self.assertEqual(inner["products_count"], 3)
+            self.assertEqual(
+                actor.detailed_calls,
+                [("product_extracted", 3, "tier-req-1", "tier-req-1:product_extracted:1")],
+            )
+
+        # Direct unit checks for StandbyBilling v2 readiness rules (flat vs tiered vs single-tenant)
+        sb_mt_tier = StandbyBilling(
+            actor,
+            loop,
+            required=True,
+            configured_events=set(),
+            event_prices={},
+            tier_priced_events={"product_extracted", "product_drift_detected"},
+            max_total_charge_usd=None,
+        )
+        self.assertTrue(sb_mt_tier.is_ready())
+        self.assertTrue(sb_mt_tier.is_event_billable("product_extracted"))
+
+        actor_single_tier = _StandbyActor(
+            is_ppe=True,
+            is_multi_tenant=False,
+            events={},
+            tier_priced_events={"product_extracted"},
+        )
+        sb_single_tier = StandbyBilling(
+            actor_single_tier,
+            loop,
+            required=True,
+            configured_events={"product_extracted"},
+            event_prices={},
+            tier_priced_events={"product_extracted"},
+            max_total_charge_usd=None,
+        )
+        self.assertFalse(sb_single_tier.is_ready())
+
+        # Real apify==4.3.0 ChargingManagerImplementation with tiered pay_per_event.json
+        ppe_doc = json.loads((ROOT / ".actor" / "pay_per_event.json").read_text(encoding="utf-8"))
+        pricing_info = build_ppe_pricing_info(ppe_doc, include_synthetic_start=True)
+        cfg = Configuration(actor_pricing_info=pricing_info, max_total_charge_usd=Decimal("10.00"))
+        cfg.charged_event_counts = {}
+        cm_real = ChargingManagerImplementation(cfg, MagicMock())
+        asyncio.run(cm_real.__aenter__())
+        cm_real.is_multi_tenant = True
+
+        class _RealCmActor:
+            def get_charging_manager(self) -> ChargingManagerImplementation:
+                return cm_real
+
+            async def charge(self, event_name: str, *, count: int = 1, request_id: str | None = None, idempotency_key: str | None = None):
+                return _FakeChargeResult(charged_count=count)
+
+        is_ppe, cfg_evs, ev_prices, tier_evs, _max_usd, is_mt = _extract_standby_pricing_state(_RealCmActor())
+        self.assertIs(is_ppe, True)
+        self.assertIs(is_mt, True)
+        self.assertEqual(tier_evs, {"product_extracted", "product_drift_detected"})
+        self.assertIn("product_extracted", cfg_evs)
+        self.assertIn("product_drift_detected", cfg_evs)
+        self.assertNotIn("product_extracted", ev_prices)
+        _, batch_cfg, _, _ = _extract_pricing_state(_RealCmActor())
+        self.assertIn("product_extracted", batch_cfg)
+        self.assertIn("product_drift_detected", batch_cfg)
+        sb_real = StandbyBilling(
+            _RealCmActor(),
+            loop,
+            required=True,
+            configured_events=cfg_evs,
+            event_prices=ev_prices,
+            tier_priced_events=tier_evs,
+            max_total_charge_usd=None,
+        )
+        self.assertTrue(sb_real.is_ready())
+
 
 class ManifestAndBundleTests(unittest.TestCase):
     def test_validate_publish_bundle_and_source_files_passes(self) -> None:
@@ -456,6 +596,148 @@ class ManifestAndBundleTests(unittest.TestCase):
         self.assertIn(".actor/standby_policy.json", files)
         self.assertIn(".actor/output_schema.json", files)
         self.assertIn("data/merchant_optout_domains.txt", files)
+        self.assertIn("scripts/build_mcpb.py", files)
+        self.assertFalse(any(name.startswith("dist/") or name.endswith(".mcpb") for name in files))
+
+    def test_tiered_ppe_manifest_and_validator_rejects_invalid_configs(self) -> None:
+        ppe = json.loads((ROOT / ".actor" / "pay_per_event.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            set(ppe.keys()),
+            {"apify-actor-start", "product_extracted", "store_snapshot_compared", "product_drift_detected"},
+        )
+        self.assertEqual(ppe["apify-actor-start"]["eventPriceUsd"], 0.00005)
+        self.assertEqual(ppe["store_snapshot_compared"]["eventPriceUsd"], 0.005)
+        expected_tiers = {
+            "FREE": {"tieredEventPriceUsd": 0.0008},
+            "BRONZE": {"tieredEventPriceUsd": 0.0007},
+            "SILVER": {"tieredEventPriceUsd": 0.0006},
+            "GOLD": {"tieredEventPriceUsd": 0.0005},
+        }
+        for ev_name, primary in (("product_extracted", True), ("product_drift_detected", False)):
+            self.assertNotIn("eventPriceUsd", ppe[ev_name])
+            self.assertEqual(ppe[ev_name]["eventTieredPricingUsd"], expected_tiers)
+            self.assertIs(ppe[ev_name]["isPrimaryEvent"], primary)
+
+        pricing_info = build_ppe_pricing_info(ppe, include_synthetic_start=True)
+        model = PayPerEventActorPricingInfo.model_validate(pricing_info)
+        self.assertEqual(len(model.pricing_per_event.actor_charge_events), 4)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_root = Path(tmp) / "proj"
+            shutil.copytree(
+                ROOT,
+                bad_root,
+                ignore=shutil.ignore_patterns(".venv", ".git", "dist", "__pycache__", ".pytest_cache", "storage", "build", "*.egg-info"),
+            )
+            bad_ppe = json.loads((bad_root / ".actor" / "pay_per_event.json").read_text(encoding="utf-8"))
+            bad_ppe["product_extracted"]["eventTieredPricingUsd"]["GOLD"]["tieredEventPriceUsd"] = 0.001
+            (bad_root / ".actor" / "pay_per_event.json").write_text(json.dumps(bad_ppe), encoding="utf-8")
+            self.assertTrue(validate_publish_bundle(bad_root))
+
+    def test_v110_versions_server_json_readme_and_deterministic_mcpb(self) -> None:
+        pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        server_json = json.loads((ROOT / "server.json").read_text(encoding="utf-8"))
+        actor_json = json.loads((ROOT / ".actor" / "actor.json").read_text(encoding="utf-8"))
+        init_resp = handle_mcp_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+        assert init_resp is not None
+
+        self.assertEqual(PKG_VERSION, "1.1.0")
+        self.assertEqual(SERVER_VERSION, "1.1.0")
+        self.assertEqual(pyproject["project"]["version"], "1.1.0")
+        self.assertEqual(server_json["version"], "1.1.0")
+        self.assertEqual(init_resp["result"]["serverInfo"]["version"], "1.1.0")
+        self.assertEqual(actor_json["version"], "1.1")
+
+        # Icon dimensions must be 512x512 PNG
+        icon_bytes = (ROOT / "assets" / "icon.png").read_bytes()
+        self.assertTrue(icon_bytes.startswith(b"\x89PNG"))
+        width, height = struct.unpack(">II", icon_bytes[16:24])
+        self.assertEqual((width, height), (512, 512))
+
+        # README uvx 1-liner + Open Benchmark preserved + no relative links
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn(
+            "uvx --from git+https://github.com/tuan10208-prog/shopify-products-price-drift-mcp shopify-products-price-drift-mcp",
+            readme,
+        )
+        self.assertIn("Open Benchmark", readme)
+        self.assertNotIn("](./", readme)
+
+        # .gitignore covers dist/, *.mcpb, build/, *.egg-info/
+        gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
+        for pat in ("dist/", "*.mcpb", "build/", "*.egg-info/"):
+            self.assertIn(pat, gitignore)
+
+        # Packaged opt-out domains file stays synced with data/ and works when DEFAULT_OPTOUT_PATH is absent (uvx wheel)
+        data_opt = (ROOT / "data" / "merchant_optout_domains.txt").read_bytes().replace(b"\r\n", b"\n")
+        pkg_opt = (ROOT / "src" / "merchant_optout_domains.txt").read_bytes().replace(b"\r\n", b"\n")
+        self.assertEqual(pkg_opt, data_opt)
+        with patch.object(sec_mod, "DEFAULT_OPTOUT_PATH", ROOT / "nonexistent" / "merchant_optout_domains.txt"):
+            self.assertTrue(sec_mod.is_domain_opted_out("https://optout-example.myshopify.com"))
+            self.assertFalse(sec_mod.is_domain_opted_out("https://www.allbirds.com"))
+
+        # Deterministic .mcpb build ignores WAR_ROOM_SPEC*, .venv, server.json, and CRLF vs LF differences
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "proj"
+            shutil.copytree(
+                ROOT,
+                proj,
+                ignore=shutil.ignore_patterns(".venv", ".git", "dist", "__pycache__", ".pytest_cache", "storage", "build", "*.egg-info"),
+            )
+            (proj / "WAR_ROOM_SPEC_decoy.md").write_text("# decoy\n", encoding="utf-8")
+            (proj / ".venv" / "Lib").mkdir(parents=True)
+            (proj / ".venv" / "Lib" / "noise.py").write_text("x = 1\n", encoding="utf-8")
+            (proj / "server.json").write_text('{"mutated": true}\n', encoding="utf-8")
+
+            out1 = Path(tmp) / "out1.mcpb"
+            out2 = Path(tmp) / "out2.mcpb"
+            r1 = build_mcpb(project_root=proj, output_path=out1)
+            (proj / "WAR_ROOM_SPEC_decoy.md").write_text("# modified decoy\n", encoding="utf-8")
+            # Simulate Windows git autocrlf=true flipping README.md to CRLF
+            (proj / "README.md").write_bytes((proj / "README.md").read_bytes().replace(b"\n", b"\r\n"))
+            r2 = build_mcpb(project_root=proj, output_path=out2)
+            self.assertEqual(r1["sha256"], r2["sha256"])
+            self.assertEqual(out1.read_bytes(), out2.read_bytes())
+
+            with zipfile.ZipFile(out1, "r") as zf:
+                names = zf.namelist()
+                self.assertIn("manifest.json", names)
+                self.assertIn("data/merchant_optout_domains.txt", names)
+                self.assertIn("src/merchant_optout_domains.txt", names)
+                self.assertIn("src/standby_billing.py", names)
+                self.assertNotIn("server.json", names)
+                self.assertFalse(any("WAR_ROOM_SPEC" in n for n in names))
+                self.assertFalse(any(".venv" in n for n in names))
+                for info in zf.infolist():
+                    self.assertEqual(info.date_time, FIXED_ZIP_TIME)
+                manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+                self.assertEqual(manifest["version"], "1.1.0")
+                self.assertEqual(manifest["server"]["type"], "uv")
+                self.assertEqual(manifest["tools"][0]["name"], "get_shopify_products")
+
+            real_built = build_mcpb(project_root=ROOT, output_path=Path(tmp) / "real.mcpb")
+            self.assertEqual(r1["sha256"], real_built["sha256"])
+            self.assertEqual(
+                server_json["packages"],
+                [
+                    {
+                        "registryType": "mcpb",
+                        "identifier": "https://github.com/tuan10208-prog/shopify-products-price-drift-mcp/releases/download/v1.1.0/shopify-products-price-drift-mcp.mcpb",
+                        "fileSha256": real_built["sha256"],
+                        "transport": {"type": "stdio"},
+                    }
+                ],
+            )
+            self.assertEqual(
+                server_json["icons"],
+                [
+                    {
+                        "src": "https://raw.githubusercontent.com/tuan10208-prog/shopify-products-price-drift-mcp/main/assets/icon.png",
+                        "mimeType": "image/png",
+                        "sizes": ["512x512"],
+                    }
+                ],
+            )
 
 
 if __name__ == "__main__":

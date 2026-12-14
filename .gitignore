@@ -6,6 +6,10 @@ storage/
 apify_storage/
 snapshots/
 evidence/
+dist/
+*.mcpb
+build/
+*.egg-info/
 .env
 COMMERCIAL_VIABILITY_AUDIT.json
 WAR_ROOM_SPEC.md

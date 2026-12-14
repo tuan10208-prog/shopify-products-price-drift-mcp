@@ -8,9 +8,16 @@ Batch drift monitoring (`onlyChanges=true`, KV snapshots) is strictly batch-only
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import sys
 import time
 from typing import Any
+
+if __package__ in (None, ""):
+    _PKG_PARENT = str(Path(__file__).resolve().parent.parent)
+    if _PKG_PARENT not in sys.path:
+        sys.path.insert(0, _PKG_PARENT)
+    __package__ = "src"
 
 from . import __version__
 from .http_client import ShopifyHttpClient
@@ -22,6 +29,7 @@ from .shopify_scraper import (
 from .standby_billing import BillingError, BillingSession
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
+SERVER_VERSION = __version__
 FORBIDDEN_STATELESS_ARGS = ("onlyChanges", "monitorKey", "baselineOnly", "snapshotStoreName")
 MCP_TIME_BUDGET_SECS = 55.0
 
