@@ -739,6 +739,49 @@ class ManifestAndBundleTests(unittest.TestCase):
                 ],
             )
 
+    def test_dataset_schema_overview_matches_real_product_keys(self) -> None:
+        from src.shopify_scraper import normalize_shopify_product
+
+        actor_json = json.loads((ROOT / ".actor" / "actor.json").read_text(encoding="utf-8"))
+        self.assertEqual((actor_json.get("storages") or {}).get("dataset"), "./dataset_schema.json")
+        ds_path = ROOT / ".actor" / "dataset_schema.json"
+        self.assertTrue(ds_path.is_file())
+        ds = json.loads(ds_path.read_text(encoding="utf-8"))
+        self.assertEqual(ds.get("actorSpecification"), 1)
+
+        overview = (ds.get("views") or {}).get("overview") or {}
+        fields = (overview.get("transformation") or {}).get("fields") or []
+        self.assertTrue(6 <= len(fields) <= 8)
+        display = overview.get("display") or {}
+        self.assertEqual(display.get("component"), "table")
+        props = display.get("properties") or {}
+        schema_props = (ds.get("fields") or {}).get("properties") or {}
+
+        sample_prod = normalize_shopify_product(
+            {
+                "id": 123,
+                "handle": "wool-runner",
+                "title": "Wool Runner",
+                "vendor": "Allbirds",
+                "product_type": "Shoes",
+                "tags": ["running"],
+                "variants": [{"id": 456, "title": "9", "price": "98.00", "available": True}],
+            },
+            store_url="https://www.allbirds.com",
+            store_domain="www.allbirds.com",
+            extraction_tier="tier1_products_json",
+        )
+        assert sample_prod is not None
+        for col in fields:
+            self.assertIn(col, sample_prod)
+            self.assertIn(col, schema_props)
+            self.assertIn(col, props)
+            self.assertTrue(props[col].get("label"))
+            self.assertIn(props[col].get("format"), {"text", "link", "number", "boolean", "array"})
+
+        source_files = {f["name"] for f in collect_actor_source_files(ROOT)}
+        self.assertIn(".actor/dataset_schema.json", source_files)
+
 
 if __name__ == "__main__":
     unittest.main()

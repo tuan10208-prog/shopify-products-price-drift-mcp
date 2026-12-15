@@ -1,0 +1,211 @@
+{
+  "actorSpecification": 1,
+  "fields": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "record_type": {
+        "type": "string",
+        "title": "Record Type",
+        "description": "Record type: 'product' in full catalog mode or 'product_drift' in onlyChanges drift mode."
+      },
+      "store_domain": {
+        "type": "string",
+        "title": "Store Domain",
+        "description": "Canonical Shopify store domain."
+      },
+      "product_id": {
+        "type": "string",
+        "title": "Product ID",
+        "description": "Shopify product identifier."
+      },
+      "handle": {
+        "type": "string",
+        "title": "Handle",
+        "description": "URL handle of the product."
+      },
+      "title": {
+        "type": "string",
+        "title": "Product Title",
+        "description": "Normalized product title."
+      },
+      "vendor": {
+        "type": "string",
+        "title": "Vendor",
+        "description": "Product brand or vendor name."
+      },
+      "product_type": {
+        "type": "string",
+        "title": "Product Type",
+        "description": "Shopify product category or type."
+      },
+      "tags": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "title": "Tags",
+        "description": "Normalized product tags."
+      },
+      "product_url": {
+        "type": "string",
+        "title": "Product URL",
+        "description": "Canonical public storefront URL for the product."
+      },
+      "image_url": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Image URL",
+        "description": "Primary CDN product image URL."
+      },
+      "created_at": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Created At",
+        "description": "Product creation timestamp."
+      },
+      "updated_at": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Updated At",
+        "description": "Product last update timestamp."
+      },
+      "published_at": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Published At",
+        "description": "Product publish timestamp."
+      },
+      "min_price": {
+        "type": "string",
+        "title": "Min Price",
+        "description": "Decimal-normalized lowest variant price."
+      },
+      "max_price": {
+        "type": "string",
+        "title": "Max Price",
+        "description": "Decimal-normalized highest variant price."
+      },
+      "any_available": {
+        "type": "boolean",
+        "title": "In Stock",
+        "description": "Whether at least one product variant is available for purchase."
+      },
+      "variants_count": {
+        "type": "integer",
+        "title": "Variants Count",
+        "description": "Total number of normalized product variants."
+      },
+      "variants": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        },
+        "title": "Variants",
+        "description": "Normalized variant pricing and boolean availability records."
+      },
+      "extraction_tier": {
+        "type": "string",
+        "title": "Extraction Tier",
+        "description": "HTTP extraction tier used for this product."
+      },
+      "body_html": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Body HTML",
+        "description": "Optional raw product HTML description when includeBodyHtml=true."
+      },
+      "change_summary": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "title": "Drift Change Summary",
+        "description": "List of drift event types detected in onlyChanges mode."
+      },
+      "variant_changes": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        },
+        "title": "Variant Changes",
+        "description": "Per-variant price and availability deltas in onlyChanges mode."
+      },
+      "detected_at": {
+        "type": "string",
+        "title": "Detected At",
+        "description": "UTC ISO-8601 timestamp when drift was detected."
+      },
+      "truncated": {
+        "type": "boolean",
+        "title": "Truncated",
+        "description": "Whether the drift scan was incomplete due to cap or deadline."
+      }
+    },
+    "additionalProperties": true
+  },
+  "views": {
+    "overview": {
+      "title": "Overview",
+      "transformation": {
+        "fields": [
+          "store_domain",
+          "title",
+          "vendor",
+          "min_price",
+          "max_price",
+          "any_available",
+          "variants_count",
+          "product_url"
+        ]
+      },
+      "display": {
+        "component": "table",
+        "properties": {
+          "store_domain": {
+            "label": "Store",
+            "format": "text"
+          },
+          "title": {
+            "label": "Product Title",
+            "format": "text"
+          },
+          "vendor": {
+            "label": "Vendor",
+            "format": "text"
+          },
+          "min_price": {
+            "label": "Min Price",
+            "format": "text"
+          },
+          "max_price": {
+            "label": "Max Price",
+            "format": "text"
+          },
+          "any_available": {
+            "label": "In Stock",
+            "format": "boolean"
+          },
+          "variants_count": {
+            "label": "Variants",
+            "format": "number"
+          },
+          "product_url": {
+            "label": "Product URL",
+            "format": "link"
+          }
+        }
+      }
+    }
+  }
+}
