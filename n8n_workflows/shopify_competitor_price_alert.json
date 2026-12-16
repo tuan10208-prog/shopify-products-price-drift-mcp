@@ -3,6 +3,38 @@
   "nodes": [
     {
       "parameters": {
+        "content": "## Shopify Competitor Price & Stock Drift Alert\n\n### How it works\nEvery 6 hours, this workflow triggers the **AURELIA Shopify Products & Price Drift MCP** Apify Actor (`onlyChanges: true`) to scan your tracked competitor Shopify storefronts via pure HTTP (no browser overhead). Whenever any product price, compare-at markdown, or variant stock availability changes compared to the previous baseline, it filters true `product_drift` records, formats a compact SKU change summary, and alerts your Slack (or optional Telegram) channel.\n\n### Setup\n1. Create an n8n **Query Auth** credential (`Name: token`, `Value: your Apify API token`) and attach it to **Run Shopify Drift Monitor (Apify)**.\n2. Replace `REPLACE_WITH_YOUR_WEBHOOK` in **Send Slack Price/Stock Alert** (or enable Telegram and fill your bot token + chat ID).\n3. Run once with `baselineOnly: true` to seed your snapshot, then leave `onlyChanges: true` on schedule.\n\n### Customization\nEdit `storeUrl` / `storeUrls` inside the HTTP Request body to track multiple competitor DTC brands simultaneously.",
+        "height": 420,
+        "width": 520,
+        "color": 5
+      },
+      "id": "d4a10001-0001-4000-8000-000000000101",
+      "name": "Workflow Overview & Setup",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -360,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Step 1-2: Poll & Filter\nQueries pure-HTTP Shopify catalog diffs and keeps only verified `product_drift` items.",
+        "height": 180,
+        "width": 440,
+        "color": 4
+      },
+      "id": "d4a10001-0001-4000-8000-000000000102",
+      "name": "Step Guide",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        420,
+        60
+      ]
+    },
+    {
+      "parameters": {
         "rule": {
           "interval": [
             {
@@ -25,21 +57,14 @@
       "parameters": {
         "method": "POST",
         "url": "https://api.apify.com/v2/acts/aurelia-labs~shopify-products-price-drift-mcp/run-sync-get-dataset-items",
-        "sendQuery": true,
-        "queryParameters": {
-          "parameters": [
-            {
-              "name": "token",
-              "value": "={{ $env.APIFY_API_TOKEN }}"
-            }
-          ]
-        },
         "sendBody": true,
         "specifyBody": "json",
         "jsonBody": "{\n  \"storeUrl\": \"https://www.allbirds.com\",\n  \"storeUrls\": [],\n  \"onlyChanges\": true,\n  \"monitorKey\": \"n8n-competitor-price-watch\",\n  \"baselineOnly\": false,\n  \"includeBodyHtml\": false\n}",
         "options": {
           "timeout": 300000
-        }
+        },
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpQueryAuth"
       },
       "id": "d4a10001-0001-4000-8000-000000000002",
       "name": "Run Shopify Drift Monitor (Apify)",
@@ -108,7 +133,7 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "={{ $env.SLACK_WEBHOOK_URL }}",
+        "url": "https://hooks.slack.com/services/REPLACE_WITH_YOUR_WEBHOOK",
         "sendBody": true,
         "specifyBody": "json",
         "jsonBody": "={{ JSON.stringify({ text: $json.slack_text }) }}",
@@ -126,10 +151,10 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "=https://api.telegram.org/bot{{ $env.TELEGRAM_BOT_TOKEN }}/sendMessage",
+        "url": "https://api.telegram.org/botREPLACE_WITH_BOT_TOKEN/sendMessage",
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ chat_id: $env.TELEGRAM_CHAT_ID, text: $json.telegram_text, disable_web_page_preview: true }) }}",
+        "jsonBody": "={{ JSON.stringify({ chat_id: 'REPLACE_WITH_CHAT_ID', text: $json.telegram_text, disable_web_page_preview: true }) }}",
         "options": {}
       },
       "id": "d4a10001-0001-4000-8000-000000000006",
@@ -142,7 +167,7 @@
       ],
       "disabled": true,
       "notesInFlow": true,
-      "notes": "Enable this node and set TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID to send alerts to Telegram."
+      "notes": "Enable this node and set bot token + chat_id placeholders to send alerts to Telegram."
     }
   ],
   "connections": {
